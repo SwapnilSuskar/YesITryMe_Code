@@ -1,5 +1,11 @@
 # https://www.robotstxt.org/robotstxt.html
 User-agent: *
-Disallow:
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /profile
+Disallow: /kyc
+Disallow: /payout
+Disallow: /wallet-transactions
+Disallow: /checkout
 
 Sitemap: https://yesitryme.com/sitemap.xml

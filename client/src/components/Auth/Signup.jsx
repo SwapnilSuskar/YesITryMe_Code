@@ -60,7 +60,7 @@ const Signup = () => {
   const { loading, error, signup, login } = useAuthStore();
 
   // Referral context
-  const { sponsorInfo, isLoading: referralLoading, error: referralError } = useReferral();
+  const { sponsorInfo, isLoading: referralLoading, error: referralError, clearReferral } = useReferral();
 
   // Track if sponsor info is missing
   const sponsorMissing = !formData.sponsorId || !formData.sponsorName;
@@ -73,11 +73,27 @@ const Signup = () => {
         sponsorId: sponsorInfo.sponsorId,
         sponsorName: sponsorInfo.sponsorName
       }));
-      // Auto-validate sponsor when coming from referral link
+      if (sponsorInfo.sponsorMobile) {
+        setSponsorMobile(sponsorInfo.sponsorMobile);
+      }
+      // Auto-validate sponsor when coming from referral link (or default Admin)
       setSponsorValidated(true);
       setSponsorLookupSuccess(`Sponsor validated: ${sponsorInfo.sponsorName} (${sponsorInfo.sponsorId})`);
     }
   }, [sponsorInfo]);
+
+  const handleChangeSponsor = () => {
+    clearReferral();
+    setSponsorValidated(false);
+    setSponsorLookupSuccess('');
+    setSponsorLookupError('');
+    setSponsorMobile('');
+    setFormData(prev => ({
+      ...prev,
+      sponsorId: '',
+      sponsorName: ''
+    }));
+  };
 
   const handleChange = (e) => {
     setFormData({
@@ -530,7 +546,7 @@ const Signup = () => {
         )}
 
         {/* Show error if sponsor info is missing */}
-        {sponsorMissing && !referralLoading && !referralError && (
+        {sponsorMissing && !referralLoading && !referralError && !sponsorLookupLoading && (
           <div className="bg-red-50 border border-red-200 rounded-lg p-4 text-center">
             <p className="text-sm text-red-600 font-semibold">
               You can't create an account because you do not have a Sponsor ID and Sponsor Name.<br />
@@ -632,11 +648,22 @@ const Signup = () => {
 
               {/* Validated Sponsor Summary */}
               {sponsorValidated && (
-                <div className="mb-4 p-3 bg-green-50 border border-green-200 rounded-md">
-                  <p className="text-sm text-green-700 font-semibold">Validated Sponsor</p>
-                  <p className="text-sm text-green-800">{formData.sponsorName} ({formData.sponsorId})</p>
-                  {sponsorMobile && (
-                    <p className="text-sm text-green-800">Mobile: {sponsorMobile}</p>
+                <div className="mb-4 p-3 bg-green-50 border border-green-200 rounded-md flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm text-green-700 font-semibold">Validated Sponsor</p>
+                    <p className="text-sm text-green-800">{formData.sponsorName} ({formData.sponsorId})</p>
+                    {sponsorMobile && (
+                      <p className="text-sm text-green-800">Mobile: {sponsorMobile}</p>
+                    )}
+                  </div>
+                  {(!sponsorInfo || formData.sponsorId === 'YITM00000001') && (
+                    <button
+                      type="button"
+                      onClick={handleChangeSponsor}
+                      className="text-xs font-medium text-[#FF4E00] hover:underline whitespace-nowrap"
+                    >
+                      Change Sponsor
+                    </button>
                   )}
                 </div>
               )}

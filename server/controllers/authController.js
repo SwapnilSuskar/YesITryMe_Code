@@ -591,7 +591,14 @@ export const getUserByReferralCode = async (req, res) => {
       return res.status(400).json({ message: "Referral code is required." });
     }
 
-    const user = await User.findOne({ referralCode });
+    let user = await User.findOne({ referralCode });
+
+    // Fallback for default admin referral (User 1 / YITM00000001)
+    if (!user && referralCode === "YITM00000001") {
+      user =
+        (await User.findOne({ userId: "YITM00000001" })) ||
+        (await User.findOne({ role: "admin" }).sort({ createdAt: 1 }));
+    }
 
     if (!user) {
       return res

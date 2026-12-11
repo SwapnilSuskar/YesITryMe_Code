@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { BrowserRouter as Router } from "react-router-dom";
 import AppRouter from "./Router/Router";
 import { ReferralProvider } from "./components/Auth/ReferralHandler";
+import SeoHandler from "./components/SEO/SeoHandler";
 import { useAuthStore } from "./store/useAuthStore";
 
 function App() {
@@ -18,6 +19,7 @@ function App() {
   return (
     <div className="overflow-x-hidden">
       <Router>
+        <SeoHandler />
         <ReferralProvider>
           {shouldRenderNotifications ? (
               <AppRouter />

@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   CheckCircle,
+  Clock,
   Loader2,
   MapPin,
   Package,
@@ -12,7 +13,9 @@ import { Link, useNavigate } from "react-router-dom";
 import { toast, ToastContainer } from "react-toastify";
 import "react-toastify/dist/ReactToastify.css";
 import api, { API_ENDPOINTS } from "../../config/api";
+import { pendingPaymentMessage } from "../../services/razorpayCheckout";
 import { useAuthStore } from "../../store/useAuthStore";
+import RazorpayPayButton from "../Payments/RazorpayPayButton";
 import { useCartStore } from "../../store/useCartStore";
 import {
   computeDeliveryTotal,
@@ -46,6 +49,8 @@ const ProductCheckout = () => {
   const [submitting, setSubmitting] = useState(false);
   const [order, setOrder] = useState(null);
   const [paymentStep, setPaymentStep] = useState(false);
+  // Razorpay: payment received but the order is not confirmed yet (message to show).
+  const [onlinePending, setOnlinePending] = useState("");
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -164,6 +169,37 @@ const ProductCheckout = () => {
     }
   };
 
+  const fetchOrderById = async (id) => {
+    try {
+      const res = await api.get(API_ENDPOINTS.productOrders.byId(id));
+      return res.data?.data || null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Razorpay: payment captured and the order confirmed by the server.
+  const handleOnlinePaid = async (view) => {
+    const current = order;
+    const fresh = current?._id ? await fetchOrderById(current._id) : null;
+    if (fresh && fresh.status !== "confirmed") {
+      // Never show the pay form again for a paid order.
+      setOrder(fresh);
+      setOnlinePending(pendingPaymentMessage(view));
+      setPaymentStep(false);
+      return;
+    }
+    setOrder(fresh || { ...current, status: "confirmed" });
+    setPaymentStep(false);
+    toast.success("Payment successful. Your order is confirmed.");
+  };
+
+  // Razorpay: payment received, confirmation still running or with support.
+  const handleOnlinePending = (view, result) => {
+    setOnlinePending(pendingPaymentMessage(result));
+    setPaymentStep(false);
+  };
+
   if (!isAuthenticated) {
     return null;
   }
@@ -235,6 +271,24 @@ const ProductCheckout = () => {
               className="mt-6 inline-flex rounded-2xl bg-emerald-600 px-6 py-3 text-sm font-bold text-white"
             >
               View my orders
+            </Link>
+          </div>
+        )}
+
+        {onlinePending && order && !showFreeConfirmed && !showSubmitted && (
+          <div className="rounded-3xl border border-amber-200 bg-amber-50/90 p-8 text-center shadow-lg">
+            <Clock className="mx-auto h-12 w-12 text-amber-500" />
+            <p className="mt-4 text-lg font-bold text-amber-900">
+              Payment received
+            </p>
+            <p className="mt-2 text-sm text-amber-800">
+              Order #{order.orderNumber} — {onlinePending}
+            </p>
+            <Link
+              to="/my-product-orders"
+              className="mt-6 inline-flex rounded-2xl bg-amber-600 px-6 py-3 text-sm font-bold text-white"
+            >
+              View order status
             </Link>
           </div>
         )}
@@ -404,6 +458,20 @@ const ProductCheckout = () => {
 
         {showPayment && order && (
           <div className="mt-8">
+            {/* Online payment (renders nothing unless enabled on the server) */}
+            {Number(order.amountPayable) >= 1 && (
+              <RazorpayPayButton
+                purpose="product_order"
+                payload={{ productOrderId: order._id }}
+                amountInr={Number(order.amountPayable)}
+                title="Pay online — instant confirmation"
+                description="Pay with UPI, card, net banking or wallet. Your order is confirmed automatically — no screenshot needed."
+                separatorLabel="or pay with the Smart Wallet QR code below"
+                onPaid={handleOnlinePaid}
+                onPending={handleOnlinePending}
+                className="mb-6"
+              />
+            )}
             <WalletTopUpVerificationForm
               variant="productOrder"
               productOrderId={order._id}

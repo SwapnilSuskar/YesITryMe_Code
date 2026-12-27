@@ -16,6 +16,7 @@ import {
     IndianRupee,
     Trash2,
 } from "lucide-react";
+import { RazorpayDashboardLink, RazorpayPaidBadge, isRazorpayMethod } from "../Payments/RazorpayPaidBadge";
 
 const AdminWalletTopUpManager = () => {
     const [topUps, setTopUps] = useState([]);
@@ -358,7 +359,13 @@ const AdminWalletTopUpManager = () => {
                                                         </span>
                                                     </div>
                                                 </td>
-                                                <td className="px-4 py-3 text-sm text-gray-700">{topUp.paymentMethod}</td>
+                                                <td className="px-4 py-3 text-sm text-gray-700">
+                                                    {isRazorpayMethod(topUp.paymentMethod) ? (
+                                                        <RazorpayPaidBadge />
+                                                    ) : (
+                                                        topUp.paymentMethod
+                                                    )}
+                                                </td>
                                                 <td className="px-4 py-3">
                                                     <p className="text-sm text-gray-700 font-mono">{topUp.transactionId}</p>
                                                 </td>
@@ -496,7 +503,21 @@ const AdminWalletTopUpManager = () => {
                                 </div>
 
                                 {/* Payment Proof */}
-                                {selectedTopUp.paymentProofUrl && (
+                                {isRazorpayMethod(selectedTopUp.paymentMethod) ? (
+                                    <div>
+                                        <h3 className="font-semibold text-gray-800 mb-3">Payment Proof</h3>
+                                        <div className="bg-gray-50 rounded-xl p-4 space-y-3">
+                                            <RazorpayPaidBadge />
+                                            <p className="text-sm text-gray-600">
+                                                Captured and verified automatically by Razorpay; the Smart Wallet was credited automatically. No screenshot was uploaded.
+                                            </p>
+                                            <RazorpayDashboardLink
+                                                href={selectedTopUp.paymentProofUrl}
+                                                paymentId={selectedTopUp.transactionId}
+                                            />
+                                        </div>
+                                    </div>
+                                ) : selectedTopUp.paymentProofUrl && (
                                     <div>
                                         <h3 className="font-semibold text-gray-800 mb-3">Payment Proof</h3>
                                         <img
@@ -526,7 +547,8 @@ const AdminWalletTopUpManager = () => {
                                                 <p className="text-gray-600">Approved:</p>
                                                 <p className="text-gray-800">
                                                     {new Date(selectedTopUp.approvedAt).toLocaleString()} by{" "}
-                                                    {selectedTopUp.approvedBy?.name || "N/A"}
+                                                    {selectedTopUp.approvedBy?.name ||
+                                                        (isRazorpayMethod(selectedTopUp.paymentMethod) ? "Razorpay (automatic)" : "N/A")}
                                                 </p>
                                             </div>
                                         )}

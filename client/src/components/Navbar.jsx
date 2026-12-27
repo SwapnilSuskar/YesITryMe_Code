@@ -1,7 +1,8 @@
-import { BookOpen, Brain, Gem, LayoutDashboard, LinkIcon, LogOut, Menu, Package, ReceiptIndianRupee, User, Users, Wallet, X, YoutubeIcon, Zap, UserCheck, IndianRupee, BatteryCharging, FileText, Server, ShoppingCart } from 'lucide-react';
+import { Store, BookOpen, Brain, Gem, LayoutDashboard, LinkIcon, LogOut, Menu, Package, ReceiptIndianRupee, User, Users, Wallet, X, YoutubeIcon, Zap, UserCheck, IndianRupee, BatteryCharging, FileText, Server, ShoppingCart } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import Logo from "../assets/Logo.png";
+import { FRANCHISES_ENABLED } from "../config/features";
 import { useAuthStore } from '../store/useAuthStore';
 import { useCartStore } from '../store/useCartStore';
 import NotificationBell from './UI/NotificationBell';
@@ -46,6 +47,7 @@ const Navbar = () => {
     { name: 'Profile', path: '/profile', icon: User },
     { name: 'KYC', path: '/kyc', icon: LinkIcon },
     { name: 'AI Tools', path: '/ai-tools', icon: Brain },
+    ...(FRANCHISES_ENABLED ? [{ name: 'My franchises', path: '/my-franchises', icon: Store }] : []),
     { name: 'My orders', path: '/my-product-orders', icon: Package },
     {name: "My shoping", path:"/products", icon: ShoppingCart},
     { name: 'My Ebooks', path: '/ebooks', icon: BookOpen },

@@ -11,11 +11,18 @@ import {
   getRechargeStats,
   updateRecharge,
   deleteRecharge,
+  runRechargeReconcile,
 } from "../controllers/rechargeController.js";
 import { protect } from "../middleware/authMiddleware.js";
 import { admin } from "../middleware/authMiddleware.js";
 
 const router = express.Router();
+
+// Scheduled reconcile job (Vercel Cron sends GET). No user login: the
+// handler requires "Authorization: Bearer <CRON_SECRET>". Registered first
+// so no parameterised route can match it.
+router.get("/cron/reconcile", runRechargeReconcile);
+router.post("/cron/reconcile", runRechargeReconcile);
 
 // Protected user routes
 router.get("/plans", protect, fetchRechargePlans);

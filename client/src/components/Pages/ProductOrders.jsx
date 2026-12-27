@@ -1,8 +1,9 @@
-import { ArrowLeft, Loader2, Package } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowLeft, Clock, Loader2, Package } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import api, { API_ENDPOINTS } from "../../config/api";
 import { useAuthStore } from "../../store/useAuthStore";
+import RazorpayPayButton from "../Payments/RazorpayPayButton";
 import LoginPrompt from "../UI/LoginPrompt";
 
 const statusLabel = {
@@ -24,22 +25,28 @@ const ProductOrders = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
+  const loadOrders = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
+    setError("");
+    try {
+      const res = await api.get(API_ENDPOINTS.productOrders.mine);
+      setOrders(res.data?.data || []);
+    } catch (err) {
+      setError(err.response?.data?.message || "Failed to load orders");
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!user || !token) return;
-    const load = async () => {
-      setLoading(true);
-      setError("");
-      try {
-        const res = await api.get(API_ENDPOINTS.productOrders.mine);
-        setOrders(res.data?.data || []);
-      } catch (err) {
-        setError(err.response?.data?.message || "Failed to load orders");
-      } finally {
-        setLoading(false);
-      }
-    };
-    load();
-  }, [user, token]);
+    loadOrders();
+  }, [user, token, loadOrders]);
+
+  // After an online (Razorpay) payment: refresh quietly so the status updates in place.
+  const handleOnlinePaymentDone = () => {
+    loadOrders({ silent: true });
+  };
 
   if (!user || !token) {
     return <LoginPrompt type="default" />;
@@ -125,6 +132,26 @@ const ProductOrders = () => {
                     </span>
                   )}
                 </div>
+                {o.status === "awaiting_payment" && o.razorpayPaymentId && (
+                  <p className="mt-3 flex items-start gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800">
+                    <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Online payment received — confirming your order. No need to pay again.
+                  </p>
+                )}
+                {o.status === "awaiting_payment" &&
+                  !o.razorpayPaymentId &&
+                  Number(o.amountPayable) >= 1 && (
+                    <RazorpayPayButton
+                      purpose="product_order"
+                      payload={{ productOrderId: o._id }}
+                      amountInr={Number(o.amountPayable)}
+                      label={`Pay now ₹${money(o.amountPayable)} (UPI / Card / NetBanking)`}
+                      onPaid={handleOnlinePaymentDone}
+                      onPending={handleOnlinePaymentDone}
+                      size="sm"
+                      className="mt-3 sm:max-w-sm"
+                    />
+                  )}
               </li>
             ))}
           </ul>

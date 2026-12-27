@@ -217,6 +217,51 @@ const rechargeSchema = new mongoose.Schema(
     refundedAt: {
       type: Date,
     },
+    // Set once when the success receipt email is claimed, so it is sent only once
+    receiptSentAt: {
+      type: Date,
+    },
+    // 2 = created by the atomic lifecycle flow. Only these are checked and
+    // finished automatically. No default on purpose: older records must stay
+    // without it.
+    lifecycleVersion: {
+      type: Number,
+    },
+    // While set and in the future, the request that started this recharge is
+    // still talking to the provider; other status checks must leave it alone.
+    providerLeaseUntil: {
+      type: Date,
+    },
+    // Reconcile job bookkeeping (services/rechargeReconcilerService.js).
+    // Last time a status check was claimed for this recharge, and how many.
+    lastStatusCheckAt: {
+      type: Date,
+    },
+    statusCheckCount: {
+      type: Number,
+      default: 0,
+    },
+    // Set when the recharge became success/failed (payout or refund due);
+    // settledAt once that payout/refund is fully done.
+    settlementStartedAt: {
+      type: Date,
+    },
+    settledAt: {
+      type: Date,
+    },
+    // Settlement retries by the reconcile job.
+    settleAttempts: {
+      type: Number,
+      default: 0,
+    },
+    lastSettleAttemptAt: {
+      type: Date,
+    },
+    // Stuck (open too long, or settlement keeps failing): needs a person.
+    needsReview: {
+      type: Boolean,
+      default: false,
+    },
     adminNotes: {
       type: String,
       default: "",
@@ -234,6 +279,9 @@ rechargeSchema.index({ mobileNumber: 1 });
 rechargeSchema.index({ aiTopUpOrderId: 1 });
 rechargeSchema.index({ phonePeTransactionId: 1 });
 rechargeSchema.index({ createdAt: -1 });
+// Reconcile job: status sweep and settlement sweep.
+rechargeSchema.index({ status: 1, lastStatusCheckAt: 1 });
+rechargeSchema.index({ settledAt: 1, settlementStartedAt: 1 });
 
 const Recharge = mongoose.model("Recharge", rechargeSchema);
 

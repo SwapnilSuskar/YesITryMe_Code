@@ -7,6 +7,7 @@ import Signup from '../components/Auth/Signup';
 import AdminLogin from '../components/Auth/AdminLogin';
 import TermsAndConditions from '../components/Pages/TermsAndConditions';
 import PrivacyPolicy from '../components/Pages/PrivacyPolicy';
+import CookiePolicy from '../components/Pages/CookiePolicy';
 import Footer from '../components/UI/Footer';
 import { Outlet } from 'react-router-dom';
 import WelcomeBanner from '../components/UI/WelcomeBanner';
@@ -78,6 +79,10 @@ import NotFound from '../components/Pages/NotFound';
 import MyServices from '../components/User/MyServices';
 import ServiceManager from '../components/Admin/ServiceManager';
 import AdminProductOrderManager from '../components/Admin/AdminProductOrderManager';
+import AdminFranchises from '../components/Admin/AdminFranchises';
+import MyFranchises from '../components/User/MyFranchises';
+import { FRANCHISES_ENABLED } from '../config/features';
+import AdminRazorpayPayments from '../components/Admin/AdminRazorpayPayments';
 
 const LayoutWithNavbar = () => {
   const location = useLocation();
@@ -163,9 +168,12 @@ const AppRouter = () => {
         <Route path="/terms-of-service" element={<TermsAndConditions />} />
         <Route path="/privacy" element={<PrivacyPolicy />} />
         <Route path="/privacy-policy" element={<PrivacyPolicy />} />
+        <Route path="/cookies" element={<CookiePolicy />} />
         <Route path="/courses" element={<Courses />} />
         <Route path="/courses/:courseId" element={<CourseDetail />} />
         <Route path="/packages" element={<Package key="standard" />} />
+        {/* Old footer URL; keep it working for bookmarks and shared links */}
+        <Route path="/package" element={<Navigate to={{ pathname: '/packages', search: location.search }} replace />} />
         <Route path="/pro-packages" element={<Package key="pro" variant="pro" />} />
         <Route path="/ebooks" element={<Ebooks />} />
         <Route path="/super-packages" element={<SuperPackages />} />
@@ -173,6 +181,7 @@ const AppRouter = () => {
         <Route path="/products/:id" element={<ProductDetail />} />
         <Route path="/cart" element={<ProductCart />} />
         <Route path="/checkout/products" element={<ProductCheckout />} />
+        {FRANCHISES_ENABLED && <Route path="/my-franchises" element={<MyFranchises />} />}
         <Route path="/my-product-orders" element={<ProductOrders />} />
         <Route path="/ai-tools/:toolName" element={<AiToolsDetailer />} />
         <Route path="/ai-tools" element={<AiTools />} />
@@ -235,7 +244,9 @@ const AppRouter = () => {
         <Route path="dth-analysis" element={<AdminDTHAnalysis />} />
         <Route path="wallet-topup-manager" element={<AdminWalletTopUpManager />} />
         <Route path="course-content" element={<CourseContentManager />} />
+        {FRANCHISES_ENABLED && <Route path="franchises" element={<AdminFranchises />} />}
         <Route path="product-orders" element={<AdminProductOrderManager />} />
+        <Route path="razorpay-payments" element={<AdminRazorpayPayments />} />
       </Route>
 
       {/* Catch-all route for 404 */}

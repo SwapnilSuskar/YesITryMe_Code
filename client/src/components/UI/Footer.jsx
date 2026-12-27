@@ -74,7 +74,7 @@ const Footer = () => {
                 </Link>
               </li>
               <li>
-                <Link to="/package" className="text-gray-300 hover:text-orange-400 transition-colors duration-300 flex items-center group">
+                <Link to="/packages" className="text-gray-300 hover:text-orange-400 transition-colors duration-300 flex items-center group">
                   <Package className="w-4 h-4 mr-3 text-orange-400 group-hover:scale-110 transition-transform duration-300" />
                   Packages
                 </Link>

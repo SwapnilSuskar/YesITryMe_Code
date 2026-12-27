@@ -1,4 +1,4 @@
-import { BarChart3, BookOpen, CreditCard, Edit, Eye, FileText, Image as ImageIcon, MoreVertical, Package, Quote, Search, ShieldCheck, ShoppingCart, Trash2, Tv, User, Wallet, Briefcase } from "lucide-react";
+import { BarChart3, BookOpen, CreditCard, Edit, Eye, FileText, Image as ImageIcon, MoreVertical, Package, Quote, Search, ShieldCheck, ShoppingCart, Trash2, Tv, User, Wallet, Briefcase, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import api, { API_ENDPOINTS } from "../../config/api";
@@ -322,6 +322,23 @@ const AdminDashboard = () => {
                 <div>
                   <h3 className="font-bold text-sm">Payment Manager</h3>
                   <p className="text-xs opacity-75 mt-1">Verify payments</p>
+                </div>
+              </div>
+            </Link>
+            <Link
+              to="/admin/razorpay-payments"
+              className={`group relative p-6 rounded-2xl transition-all duration-300 transform hover:scale-105 hover:shadow-xl ${location.pathname === "/admin/razorpay-payments"
+                ? "bg-gradient-to-br from-[#FF4E00] to-orange-500 text-white shadow-lg"
+                : "bg-gradient-to-br from-white to-gray-50 text-gray-700 hover:from-orange-50 hover:to-orange-100 border border-gray-200 hover:border-orange-300"
+                }`}
+            >
+              <div className="flex flex-col items-center text-center gap-3">
+                <div className={`p-3 rounded-xl ${location.pathname === "/admin/razorpay-payments" ? "bg-white/20" : "bg-emerald-100 group-hover:bg-emerald-200"}`}>
+                  <Zap className={`w-8 h-8 ${location.pathname === "/admin/razorpay-payments" ? "text-white" : "text-emerald-600"}`} />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm">Online Payments</h3>
+                  <p className="text-xs opacity-75 mt-1">Razorpay orders</p>
                 </div>
               </div>
             </Link>

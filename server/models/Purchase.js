@@ -71,7 +71,8 @@ const purchaseSchema = new mongoose.Schema({
       'net_banking', 'credit_card', 'debit_card',
       'Google Pay', 'PhonePe', 'Paytm', 'Amazon Pay',
       'Net Banking', 'Credit Card', 'Debit Card',
-      'UPI', 'Bank Transfer', 'Online', 'Cash'
+      'UPI', 'Bank Transfer', 'Online', 'Cash',
+      'razorpay'
     ]
   },
   paymentStatus: {

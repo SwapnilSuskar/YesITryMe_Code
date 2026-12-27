@@ -86,6 +86,7 @@ api.interceptors.response.use(
 export default api;
 
 export const API_ENDPOINTS = {
+  franchises: `${API_URL}/api/franchises`,
   base: API_URL,
   admin: {
     users: `${API_URL}/api/admin/users`,
@@ -324,5 +325,19 @@ export const API_ENDPOINTS = {
   // Shareable story images for WhatsApp Status / Instagram Story
   storyCard: {
     transaction: (txId) => `${API_URL}/api/story-card/transaction/${txId}`,
+  },
+  // Razorpay online payments. The server decides whether they are on
+  // (GET config); with the flag off nothing on the client uses these.
+  razorpay: {
+    config: `${API_URL}/api/razorpay/config`,
+    createOrder: `${API_URL}/api/razorpay/orders`,
+    verify: `${API_URL}/api/razorpay/verify`,
+    status: (orderId) =>
+      `${API_URL}/api/razorpay/orders/${encodeURIComponent(orderId)}/status`,
+    adminPayments: `${API_URL}/api/razorpay/admin/payments`,
+    adminCheck: (id) =>
+      `${API_URL}/api/razorpay/admin/payments/${encodeURIComponent(id)}/check`,
+    adminResolve: (id) =>
+      `${API_URL}/api/razorpay/admin/payments/${encodeURIComponent(id)}/resolve`,
   },
 };

@@ -748,7 +748,7 @@ class ReferralService {
       console.log(`📊 Unassigned commission: ₹${unassignedCommission}`);
 
       // Create purchase record
-      const purchaseId = generatePurchaseId();
+      const purchaseId = purchaseData.purchaseId || generatePurchaseId();
       const purchase = new Purchase({
         purchaseId,
         purchaserId,

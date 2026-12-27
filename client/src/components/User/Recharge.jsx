@@ -117,7 +117,26 @@ const Recharge = () => {
         };
     }, [fetchWalletBalance]);
 
-    const handleAddMoneySuccess = () => {
+    const handleAddMoneySuccess = (data) => {
+        if (data?.mode === 'razorpay') {
+            // Online (Razorpay) top-up: credited automatically, so refresh the balance now.
+            setShowAddMoneyForm(false);
+            if (data.status === 'fulfilled') {
+                const added = data.amountInr != null ? Number(data.amountInr) : NaN;
+                showSuccess(
+                    Number.isFinite(added)
+                        ? `₹${added.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} added to your Smart Wallet`
+                        : 'Money added to your Smart Wallet'
+                );
+                if (data.newBalance != null && Number.isFinite(Number(data.newBalance))) {
+                    setSmartWalletBalance(Number(data.newBalance));
+                }
+            } else {
+                showSuccess('Payment received. Your Smart Wallet will be credited shortly — no need to pay again.');
+            }
+            fetchWalletBalance();
+            return;
+        }
         setShowAddMoneyForm(false);
         showSuccess('Wallet top-up request submitted successfully! Admin will review and approve your request.');
         // Refresh balance after a short delay to allow admin to approve

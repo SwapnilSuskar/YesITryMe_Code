@@ -1,6 +1,6 @@
 import {
     AlertCircle,
-    CheckCircle, FileText,
+    CheckCircle, Clock, FileText,
     Loader2,
     Mail,
     Phone,
@@ -9,12 +9,16 @@ import {
     Upload,
     User,
     XCircle,
-    Wallet
+    Wallet,
+    Zap
 } from "lucide-react";
 import { useRef, useState, useEffect } from "react";
 import PackagePaymentScanner from "../../assets/PackagePayment/PackagePaymentScanner.jpg";
 import api, { API_ENDPOINTS } from "../../config/api";
+import useRazorpay from "../../hooks/useRazorpay";
+import { pendingPaymentMessage } from "../../services/razorpayCheckout";
 import { useAuthStore } from "../../store/useAuthStore";
+import RazorpayPayButton from "../Payments/RazorpayPayButton";
 
 const roundMoney = (n) => Math.round(Number(n) * 100) / 100;
 
@@ -57,6 +61,46 @@ const WalletTopUpVerificationForm = ({
     const [success, setSuccess] = useState(false);
 
     const isProductOrder = variant === "productOrder";
+
+    // Razorpay online top-up (variant "topup" only; renders nothing unless enabled on the server)
+    const { config: rzpConfig, isEnabledFor: isRazorpayEnabledFor } = useRazorpay();
+    const [onlineResult, setOnlineResult] = useState(null); // { kind: "paid" | "pending", view, message }
+    const onlineEnabled = !isProductOrder && isRazorpayEnabledFor("wallet_topup");
+    const onlineMinInr = rzpConfig?.topUp?.minInr ?? 300;
+    const onlineMaxInr = rzpConfig?.topUp?.maxInr ?? 50000;
+    const typedAmount = parseFloat(formData.paymentAmount);
+    const onlineAmount = Number.isFinite(typedAmount) ? roundMoney(typedAmount) : 0;
+    const onlineAmountOk = onlineAmount >= onlineMinInr && onlineAmount <= onlineMaxInr;
+    const formatRupees = (n) =>
+        Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    const onlineDisabledReason = !formData.paymentAmount
+        ? `Enter an amount between ₹${formatRupees(onlineMinInr)} and ₹${formatRupees(onlineMaxInr)} to pay online.`
+        : `Online top-up must be between ₹${formatRupees(onlineMinInr)} and ₹${formatRupees(onlineMaxInr)}.`;
+
+    const handleOnlinePaid = (view) => {
+        setOnlineResult({ kind: "paid", view });
+    };
+
+    const handleOnlinePending = (view, result) => {
+        setOnlineResult({ kind: "pending", view, message: pendingPaymentMessage(result) });
+    };
+
+    const finishOnlinePayment = () => {
+        const view = onlineResult?.view || null;
+        const result = view?.result || {};
+        if (onSuccess) {
+            onSuccess({
+                mode: "razorpay",
+                status: view?.status || "processing",
+                amountInr: result.amountInr ?? view?.amountInr ?? null,
+                newBalance: result.newBalance ?? null,
+                topUpId: result.topUpId || null,
+                orderId: view?.orderId || null,
+                paymentId: view?.paymentId || null,
+            });
+        }
+        if (onClose) onClose();
+    };
 
     useEffect(() => {
         if (!isProductOrder || fixedAmount == null || Number.isNaN(Number(fixedAmount))) return;
@@ -222,6 +266,52 @@ const WalletTopUpVerificationForm = ({
         }
     };
 
+    if (onlineResult && !isProductOrder) {
+        const paid = onlineResult.kind === "paid";
+        const view = onlineResult.view || {};
+        const creditedInr = view.result?.amountInr ?? view.amountInr;
+        const newBalance = view.result?.newBalance;
+        return (
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-2 sm:p-4">
+                <div className="bg-white rounded-2xl p-4 sm:p-8 max-w-md w-full text-center" role="status" aria-live="polite">
+                    <div className={`w-12 h-12 sm:w-16 sm:h-16 ${paid ? "bg-green-100" : "bg-amber-100"} rounded-full flex items-center justify-center mx-auto mb-3 sm:mb-4`}>
+                        {paid ? (
+                            <CheckCircle className="w-6 h-6 sm:w-8 sm:h-8 text-green-600" />
+                        ) : (
+                            <Clock className="w-6 h-6 sm:w-8 sm:h-8 text-amber-600" />
+                        )}
+                    </div>
+                    <h3 className="text-lg sm:text-xl font-bold text-gray-800 mb-2">
+                        {paid
+                            ? creditedInr != null
+                                ? `₹${Number(creditedInr).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} added to your Smart Wallet`
+                                : "Money added to your Smart Wallet"
+                            : "Payment received — we'll credit your wallet shortly"}
+                    </h3>
+                    <p className="text-sm sm:text-base text-gray-600 mb-4 sm:mb-6">
+                        {paid
+                            ? newBalance != null
+                                ? `New Smart Wallet balance: ₹${Number(newBalance).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                                : "Your Smart Wallet balance has been updated."
+                            : onlineResult.message}
+                    </p>
+                    {view.paymentId && (
+                        <p className="text-xs text-gray-500 mb-4 break-all">
+                            Payment ID: <span className="font-mono">{view.paymentId}</span>
+                        </p>
+                    )}
+                    <button
+                        type="button"
+                        onClick={finishOnlinePayment}
+                        className="w-full bg-gradient-to-r from-[#FF4E00] to-orange-500 text-white py-2 sm:py-3 rounded-xl font-semibold hover:shadow-lg transition-all text-sm sm:text-base"
+                    >
+                        Continue
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
     if (success && !embed) {
         return (
             <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-2 sm:p-4">
@@ -318,6 +408,30 @@ const WalletTopUpVerificationForm = ({
                         {/* Step 1: QR Code & Payment */}
                         {currentStep === 1 && (
                             <div className="text-center space-y-4 sm:space-y-6">
+                                {/* Online top-up shortcut (only when enabled on the server) */}
+                                {onlineEnabled && (
+                                    <div className="max-w-2xl mx-auto rounded-2xl border-2 border-orange-200 bg-gradient-to-br from-orange-50 via-white to-amber-50 p-4 text-left shadow-sm flex flex-col sm:flex-row sm:items-center gap-3">
+                                        <div className="flex items-start gap-3 flex-1 min-w-0">
+                                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#CC3E00] text-white shadow-sm">
+                                                <Zap className="h-5 w-5" aria-hidden="true" />
+                                            </div>
+                                            <div className="min-w-0">
+                                                <p className="text-base font-bold text-gray-900">Pay online — money added instantly</p>
+                                                <p className="mt-0.5 text-xs sm:text-sm text-gray-600">
+                                                    UPI, card, net banking or wallet. No QR scan or screenshot needed — enter the amount in the next step and choose &quot;Pay online&quot;.
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={nextStep}
+                                            className="w-full sm:w-auto shrink-0 px-4 py-2.5 rounded-xl bg-[#CC3E00] hover:bg-[#B33700] text-white text-sm font-semibold shadow-sm transition-colors"
+                                        >
+                                            Pay online
+                                        </button>
+                                    </div>
+                                )}
+
                                 <div className="bg-gradient-to-br from-blue-50 to-indigo-50 rounded-xl sm:rounded-2xl p-4 sm:p-8 border border-blue-200">
                                     <h3 className="text-lg sm:text-xl font-semibold text-gray-800 mb-4 sm:mb-6 flex items-center justify-center gap-2">
                                         <QrCode className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600" />
@@ -433,6 +547,21 @@ const WalletTopUpVerificationForm = ({
                                                         Please enter at least ₹300 to proceed
                                                     </p>
                                                 )}
+
+                                                {/* Online top-up (renders nothing unless enabled on the server) */}
+                                                <RazorpayPayButton
+                                                    purpose="wallet_topup"
+                                                    payload={{ amount: onlineAmount }}
+                                                    amountInr={onlineAmountOk ? onlineAmount : undefined}
+                                                    disabled={!onlineAmountOk}
+                                                    disabledReason={onlineDisabledReason}
+                                                    title="Pay online — money added instantly"
+                                                    description="Pay this amount with UPI, card, net banking or wallet. Your Smart Wallet is credited automatically."
+                                                    separatorLabel="Already paid with the QR code? Fill in the details below"
+                                                    onPaid={handleOnlinePaid}
+                                                    onPending={handleOnlinePending}
+                                                    className="mt-4"
+                                                />
                                             </>
                                         )}
                                     </div>

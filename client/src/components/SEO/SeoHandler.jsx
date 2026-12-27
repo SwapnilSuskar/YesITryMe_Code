@@ -67,6 +67,10 @@ const ROUTE_SEO = {
     title: 'Privacy Policy | YesITryMe Marketing LLP',
     description: 'Read the Privacy Policy of YesITryMe Marketing LLP to learn how your data is protected.',
   },
+  '/cookies': {
+    title: 'Cookie Policy | YesITryMe Marketing LLP',
+    description: 'Learn how YesITryMe Marketing LLP uses cookies and browser storage, and how you can control them.',
+  },
 };
 
 const NOINDEX_PREFIXES = [
@@ -90,6 +94,7 @@ const NOINDEX_PREFIXES = [
   '/nominee',
   '/recharge',
   '/checkout',
+  '/my-franchises',
   '/my-product-orders',
   '/forgot-password',
 ];

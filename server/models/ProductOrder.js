@@ -57,6 +57,16 @@ const productOrderSchema = new mongoose.Schema(
     verifiedBy: { type: String },
     adminNotes: { type: String, default: "" },
     rejectionReason: { type: String, default: "" },
+    // Online payment (Razorpay). Optional and WITHOUT defaults on purpose:
+    // manual orders never get these fields, and "razorpayPaymentId exists" is
+    // the claim marker that stops a manual proof from overwriting a paid order.
+    // Written by services/razorpay/handlers/productOrder.js.
+    paymentGateway: { type: String, enum: ["manual", "razorpay"] },
+    razorpayOrderId: { type: String },
+    razorpayPaymentId: { type: String },
+    paidAt: { type: Date },
+    /** true when the order was paid online but the user no longer had the coins it applied. */
+    coinDeductionFailed: { type: Boolean },
     productCommissionsDistributed: { type: Boolean, default: false },
     commissionsDistributedAt: { type: Date },
     totalCommissionDistributed: { type: Number, default: 0 },
@@ -87,6 +97,9 @@ const productOrderSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+// Look up an order by its Razorpay order id (admin/support). Not unique.
+productOrderSchema.index({ razorpayOrderId: 1 }, { sparse: true });
 
 const ProductOrder = mongoose.model("ProductOrder", productOrderSchema);
 

@@ -16,7 +16,9 @@ import {
 import { useRef, useState } from "react";
 import PackagePaymentScanner from "../../assets/PackagePayment/PackagePaymentScanner.jpg";
 import api, { API_ENDPOINTS } from "../../config/api";
+import { pendingPaymentMessage } from "../../services/razorpayCheckout";
 import { useAuthStore } from "../../store/useAuthStore";
+import RazorpayPayButton from "../Payments/RazorpayPayButton";
 
 const SuperPackagePaymentVerificationForm = ({ packageData, onClose, onSuccess }) => {
     const { user } = useAuthStore();
@@ -43,6 +45,32 @@ const SuperPackagePaymentVerificationForm = ({ packageData, onClose, onSuccess }
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [success, setSuccess] = useState(false);
+    // Razorpay online payment result: { kind: "paid" | "pending", view, message }
+    const [onlineResult, setOnlineResult] = useState(null);
+
+    const handleOnlinePaid = (view) => {
+        setOnlineResult({ kind: "paid", view });
+        // The super package is active now: refresh the stored account status right away.
+        useAuthStore.getState().syncUserStatus?.();
+    };
+
+    const handleOnlinePending = (view, result) => {
+        setOnlineResult({ kind: "pending", view, message: pendingPaymentMessage(result) });
+    };
+
+    const finishOnlinePayment = () => {
+        const view = onlineResult?.view || null;
+        if (onSuccess) {
+            onSuccess({
+                ...(view?.result || {}),
+                mode: "razorpay",
+                status: view?.status || "processing",
+                orderId: view?.orderId || null,
+                paymentId: view?.paymentId || null,
+            });
+        }
+        if (onClose) onClose();
+    };
 
     const handleInputChange = (e) => {
         const { name, value } = e.target;
@@ -154,6 +182,46 @@ const SuperPackagePaymentVerificationForm = ({ packageData, onClose, onSuccess }
         }
     };
 
+    if (onlineResult) {
+        const paid = onlineResult.kind === "paid";
+        const paymentId = onlineResult.view?.paymentId;
+        return (
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-2 sm:p-4">
+                <div className="bg-white rounded-2xl p-4 sm:p-8 max-w-md w-full text-center" role="status" aria-live="polite">
+                    <div className={`w-12 h-12 sm:w-16 sm:h-16 ${paid ? "bg-green-100" : "bg-amber-100"} rounded-full flex items-center justify-center mx-auto mb-3 sm:mb-4`}>
+                        {paid ? (
+                            <CheckCircle className="w-6 h-6 sm:w-8 sm:h-8 text-green-600" />
+                        ) : (
+                            <Clock className="w-6 h-6 sm:w-8 sm:h-8 text-amber-600" />
+                        )}
+                    </div>
+                    <h3 className="text-lg sm:text-xl font-bold text-gray-800 mb-2">
+                        {paid
+                            ? "Payment successful — your package is active"
+                            : "Payment received — we'll activate it shortly"}
+                    </h3>
+                    <p className="text-sm sm:text-base text-gray-600 mb-4 sm:mb-6">
+                        {paid
+                            ? `${packageData?.name || "Your super package"} is now active on your account. Thank you for your purchase!`
+                            : onlineResult.message}
+                    </p>
+                    {paymentId && (
+                        <p className="text-xs text-gray-500 mb-4 break-all">
+                            Payment ID: <span className="font-mono">{paymentId}</span>
+                        </p>
+                    )}
+                    <button
+                        type="button"
+                        onClick={finishOnlinePayment}
+                        className="w-full bg-gradient-to-r from-[#FF4E00] to-orange-500 text-white py-2 sm:py-3 rounded-xl font-semibold hover:shadow-lg transition-all text-sm sm:text-base"
+                    >
+                        Continue
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
     if (success) {
         return (
             <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-2 sm:p-4">
@@ -237,6 +305,19 @@ const SuperPackagePaymentVerificationForm = ({ packageData, onClose, onSuccess }
                         {/* Step 1: QR Code & Payment */}
                         {currentStep === 1 && (
                             <div className="text-center space-y-4 sm:space-y-6">
+                                {/* Online payment (renders nothing unless enabled on the server) */}
+                                <RazorpayPayButton
+                                    purpose="super_package"
+                                    payload={{ superPackageId: packageData?._id || packageData?.id }}
+                                    amountInr={packageData?.price}
+                                    title="Pay online — instant activation"
+                                    description="Pay with UPI, card, net banking or wallet. Your super package is activated automatically in seconds."
+                                    separatorLabel="or pay manually by scanning the QR code"
+                                    onPaid={handleOnlinePaid}
+                                    onPending={handleOnlinePending}
+                                    className="max-w-2xl mx-auto"
+                                />
+
                                 <div className="bg-gradient-to-br from-blue-50 to-indigo-50 rounded-xl sm:rounded-2xl p-4 sm:p-8 border border-blue-200">
                                     <h3 className="text-lg sm:text-xl font-semibold text-gray-800 mb-4 sm:mb-6 flex items-center justify-center gap-2">
                                         <QrCode className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600" />

@@ -1,6 +1,6 @@
 import WalletTopUp from "../models/WalletTopUp.js";
 import Wallet from "../models/Wallet.js";
-import RechargeWallet from "../models/RechargeWallet.js";
+import { creditRechargeWallet } from "../services/rechargeWalletService.js";
 import User from "../models/User.js";
 import { v2 as cloudinary } from "cloudinary";
 import { compressPaymentProof } from "../utils/imageCompression.js";
@@ -384,53 +384,56 @@ export const approveWalletTopUp = async (req, res) => {
     const { adminNotes } = req.body;
     const adminId = req.user.userId;
 
-    const topUp = await WalletTopUp.findById(id);
+    // Claim the request in one update: only one approve (or reject) can win,
+    // so the same top-up can't be credited twice.
+    const topUp = await WalletTopUp.findOneAndUpdate(
+      { _id: id, status: "pending" },
+      {
+        $set: {
+          status: "approved",
+          approvedAt: new Date(),
+          approvedBy: adminId,
+          adminNotes: adminNotes || "",
+        },
+      },
+      { new: true }
+    );
 
     if (!topUp) {
-      return res.status(404).json({
+      const exists = await WalletTopUp.exists({ _id: id });
+      return res.status(exists ? 400 : 404).json({
         success: false,
-        message: "Wallet top-up request not found",
+        message: exists
+          ? "Wallet top-up request is not pending"
+          : "Wallet top-up request not found",
       });
     }
 
-    if (topUp.status !== "pending") {
-      return res.status(400).json({
-        success: false,
-        message: "Wallet top-up request is not pending",
-      });
+    // Credit the user's recharge wallet (separate from main wallet), at most once per top-up.
+    let rechargeWallet;
+    try {
+      ({ wallet: rechargeWallet } = await creditRechargeWallet({
+        userId: topUp.userId,
+        amount: topUp.paymentAmount,
+        totals: { totalAdded: 1 },
+        dedupe: { "transactions.topUpId": { $ne: topUp._id } },
+        txn: {
+          type: "topup",
+          description: `Recharge wallet top-up approved - Transaction ID: ${topUp.transactionId}`,
+          reference: topUp.transactionId,
+          topUpId: topUp._id,
+          adminNotes: adminNotes || "",
+        },
+      }));
+    } catch (creditError) {
+      // Put the request back to pending so the admin can retry.
+      // A retry can't double-credit: the credit is keyed on the top-up id.
+      await WalletTopUp.updateOne(
+        { _id: topUp._id, status: "approved" },
+        { $set: { status: "pending" }, $unset: { approvedAt: 1, approvedBy: 1 } }
+      );
+      throw creditError;
     }
-
-    // Update top-up status
-    topUp.status = "approved";
-    topUp.approvedAt = new Date();
-    topUp.approvedBy = adminId;
-    topUp.adminNotes = adminNotes || "";
-    await topUp.save();
-
-    // Get or create user's recharge wallet (separate from main wallet - no active/passive income)
-    const rechargeWallet = await RechargeWallet.getOrCreateWallet(topUp.userId);
-
-    // Round amount to 2 decimal places to avoid floating-point precision issues
-    const amountToAdd = Math.round(topUp.paymentAmount * 100) / 100;
-
-    // Add amount to recharge wallet balance (separate from main wallet)
-    rechargeWallet.balance =
-      Math.round((rechargeWallet.balance + amountToAdd) * 100) / 100;
-    rechargeWallet.totalAdded =
-      Math.round((rechargeWallet.totalAdded + amountToAdd) * 100) / 100;
-
-    // Add transaction record
-    rechargeWallet.transactions.push({
-      type: "topup",
-      amount: amountToAdd,
-      description: `Recharge wallet top-up approved - Transaction ID: ${topUp.transactionId}`,
-      status: "completed",
-      reference: topUp.transactionId,
-      topUpId: topUp._id,
-      adminNotes: adminNotes || "",
-    });
-
-    await rechargeWallet.save();
 
     // Get user details for notification and email receipt
     const user = await User.findOne({ userId: topUp.userId });
@@ -491,29 +494,31 @@ export const rejectWalletTopUp = async (req, res) => {
     const { rejectionReason, adminNotes } = req.body;
     const adminId = req.user.userId;
 
-    const topUp = await WalletTopUp.findById(id);
+    // Claim the request in one update, so a reject can't overwrite an approval
+    // that is happening at the same moment.
+    const topUp = await WalletTopUp.findOneAndUpdate(
+      { _id: id, status: "pending" },
+      {
+        $set: {
+          status: "rejected",
+          rejectedAt: new Date(),
+          rejectedBy: adminId,
+          rejectionReason: rejectionReason || "",
+          adminNotes: adminNotes || "",
+        },
+      },
+      { new: true }
+    );
 
     if (!topUp) {
-      return res.status(404).json({
+      const exists = await WalletTopUp.exists({ _id: id });
+      return res.status(exists ? 400 : 404).json({
         success: false,
-        message: "Wallet top-up request not found",
+        message: exists
+          ? "Wallet top-up request is not pending"
+          : "Wallet top-up request not found",
       });
     }
-
-    if (topUp.status !== "pending") {
-      return res.status(400).json({
-        success: false,
-        message: "Wallet top-up request is not pending",
-      });
-    }
-
-    // Update top-up status
-    topUp.status = "rejected";
-    topUp.rejectedAt = new Date();
-    topUp.rejectedBy = adminId;
-    topUp.rejectionReason = rejectionReason || "";
-    topUp.adminNotes = adminNotes || "";
-    await topUp.save();
 
     return res.status(200).json({
       success: true,

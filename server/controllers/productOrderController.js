@@ -66,8 +66,11 @@ async function refundProductOrderCoins(order, reason) {
   );
 }
 
-/** Coins already earmarked on unpaid shop orders (not yet deducted from wallet). */
-async function sumPendingCoinsCommitted(userId) {
+/**
+ * Coins already earmarked on unpaid shop orders (not yet deducted from wallet).
+ * Also used by services/razorpay/handlers/productOrder.js.
+ */
+export async function sumPendingCoinsCommitted(userId) {
   const result = await ProductOrder.aggregate([
     {
       $match: {
@@ -182,7 +185,6 @@ export const createProductOrder = async (req, res) => {
     requestedCoinRupees = Math.min(requestedCoinRupees, maxCoinDiscountRupees);
 
     const orderNumber = await generateOrderNumber();
-    const coinReference = `PRODUCT_ORDER_${orderNumber}`;
 
     const walletFresh = await CoinWallet.getOrCreateWallet(userId);
     const pendingCommittedCoins = await sumPendingCoinsCommitted(userId);
@@ -210,70 +212,32 @@ export const createProductOrder = async (req, res) => {
       });
     }
 
-    let status = "awaiting_payment";
-    let coinsDeducted = false;
-
-    if (amountPayable < 0.01) {
-      status = "confirmed";
+    // The 20% cap means only a free order can skip payment. Never debit
+    // during creation, even if a future pricing change violates that rule.
+    const status = amountPayable < 0.01 ? "confirmed" : "awaiting_payment";
+    if (status === "confirmed" && coinsApplied > 0) {
+      return res.status(400).json({ success: false, message: "Invalid coin discount" });
     }
-
-    // Only take coins from wallet when no UPI/QR payment is due (100% coins). Otherwise deduct after admin verifies payment.
-    const needsUpiPayment = amountPayable >= 0.01;
-    if (coinsApplied > 0 && !needsUpiPayment) {
-      try {
-        const w = await CoinWallet.findOne({ userId });
-        if (!w) throw new Error("Wallet not found");
-        await w.deductCoins(
-          "product_order",
-          coinsApplied,
-          {
-            orderNumber,
-            reason: "product_checkout_zero_payable",
-          },
-          coinReference
-        );
-        coinsDeducted = true;
-      } catch (err) {
-        return res.status(400).json({
-          success: false,
-          message: err.message || "Could not apply wallet coins",
-        });
-      }
-    }
-
-    let order;
-    try {
-      order = await ProductOrder.create({
-        orderNumber,
-        userId,
-        items: resolvedItems,
-        shipping: {
-          fullName: shipping.fullName.trim(),
-          mobile: String(shipping.mobile).replace(/\D/g, "").slice(-10),
-          pincode: String(shipping.pincode).trim(),
-          address: shipping.address.trim(),
-        },
-        productSubtotal,
-        deliveryTotal,
-        maxCoinDiscountRupees,
-        coinDiscountRupees,
-        coinsApplied,
-        amountPayable,
-        upiPayUri,
-        status,
-        coinsDeducted,
-      });
-    } catch (createErr) {
-      if (coinsDeducted && coinsApplied > 0) {
-        try {
-          const tempOrder = { userId, orderNumber, coinsDeducted: true, coinsApplied };
-          await refundProductOrderCoins(tempOrder, "product_order_create_failed_refund");
-        } catch (refundErr) {
-          console.error("createProductOrder: refund after create failure:", refundErr);
-        }
-      }
-      throw createErr;
-    }
+    const order = await ProductOrder.create({
+      orderNumber,
+      userId,
+      items: resolvedItems,
+      shipping: {
+        fullName: shipping.fullName.trim(),
+        mobile: String(shipping.mobile).replace(/\D/g, "").slice(-10),
+        pincode: String(shipping.pincode).trim(),
+        address: shipping.address.trim(),
+      },
+      productSubtotal,
+      deliveryTotal,
+      maxCoinDiscountRupees,
+      coinDiscountRupees,
+      coinsApplied,
+      amountPayable,
+      upiPayUri,
+      status,
+      coinsDeducted: false,
+    });
 
     if (status === "confirmed") {
       try {
@@ -325,7 +289,9 @@ export const submitProductOrderPayment = async (req, res) => {
       return res.status(404).json({ success: false, message: "Order not found" });
     }
 
-    if (order.status !== "awaiting_payment") {
+    // razorpayPaymentId is set when an online (Razorpay) payment has claimed
+    // the order; it is never set on manual orders.
+    if (order.status !== "awaiting_payment" || order.razorpayPaymentId) {
       return res.status(400).json({
         success: false,
         message: "This order does not accept payment proof in its current state",
@@ -353,6 +319,7 @@ export const submitProductOrderPayment = async (req, res) => {
 
     let paymentProofUrl = "";
     let paymentProofPublicId = "";
+    let paymentProofResourceType = "";
 
     if (req.files?.paymentProof) {
       try {
@@ -387,6 +354,7 @@ export const submitProductOrderPayment = async (req, res) => {
         });
         paymentProofUrl = result.secure_url;
         paymentProofPublicId = result.public_id;
+        paymentProofResourceType = result.resource_type || "";
 
         if (file.tempFilePath && fs.existsSync(file.tempFilePath)) {
           try {
@@ -404,17 +372,52 @@ export const submitProductOrderPayment = async (req, res) => {
       }
     }
 
-    order.paymentMethod = paymentMethod;
-    order.transactionId = String(transactionId).trim();
-    order.payerNotes = payerNotes || "";
-    order.paymentProofUrl = paymentProofUrl;
-    order.paymentProofPublicId = paymentProofPublicId;
-    order.status = "payment_submitted";
-    await order.save();
+    // Conditional write: the order may have changed while the proof was
+    // uploading (an online payment confirmed it, or another submit won).
+    // A plain order.save() would overwrite that, so only write if it is still
+    // awaiting payment and no Razorpay payment has claimed it.
+    const updatedOrder = await ProductOrder.findOneAndUpdate(
+      {
+        _id: order._id,
+        status: "awaiting_payment",
+        razorpayPaymentId: { $exists: false },
+      },
+      {
+        $set: {
+          paymentMethod,
+          transactionId: String(transactionId).trim(),
+          payerNotes: payerNotes || "",
+          paymentProofUrl,
+          paymentProofPublicId,
+          status: "payment_submitted",
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedOrder) {
+      // The proof we just uploaded belongs to nothing now; remove it.
+      if (paymentProofPublicId) {
+        try {
+          await cloudinary.uploader.destroy(paymentProofPublicId, {
+            resource_type: paymentProofResourceType || "image",
+          });
+        } catch (cloudErr) {
+          console.warn(
+            "submitProductOrderPayment: Cloudinary cleanup:",
+            cloudErr?.message || cloudErr
+          );
+        }
+      }
+      return res.status(400).json({
+        success: false,
+        message: "This order does not accept payment proof in its current state",
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      data: order,
+      data: updatedOrder,
       message:
         "Payment proof submitted. Your order will be confirmed after admin verification.",
     });

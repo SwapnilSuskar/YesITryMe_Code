@@ -1,13 +1,29 @@
 import Recharge from "../models/Recharge.js";
 import User from "../models/User.js";
-import Wallet from "../models/Wallet.js";
 import RechargeWallet from "../models/RechargeWallet.js";
-import CoinWallet from "../models/Coin.js";
 import mongoose from "mongoose";
+import crypto from "crypto";
 import axios from "axios";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { checkActiveMemberStatus } from "../services/mlmService.js";
-import { sendMobileRechargeReceipt } from "../services/emailReceiptService.js";
+import {
+  creditRechargeWallet,
+  debitRechargeWallet,
+  ensureRechargeWallet,
+} from "../services/rechargeWalletService.js";
+import {
+  OPEN_RECHARGE_STATUSES,
+  classifyProviderStatus,
+  extractProviderStatusText,
+  finalizeRechargeFailure,
+  finalizeRechargeSuccess,
+  markRechargeProcessing,
+  settleFailedRecharge,
+} from "../services/rechargeLifecycleService.js";
+import {
+  reconcileOneRecharge,
+  reconcileRecharges,
+} from "../services/rechargeReconcilerService.js";
 
 const RECHARGE_PROXY_URL =
   process.env.RECHARGE_PROXY_URL ||
@@ -109,33 +125,46 @@ const RECHARGE_STATUS_POLL_WAIT_FIRST =
   (process.env.RECHARGE_STATUS_POLL_WAIT_FIRST || "true")
     .toString()
     .toLowerCase() !== "false";
-const PENDING_RECHARGE_STATUSES = new Set([
-  "pending",
-  "processing",
-  "payment_success",
-]);
-const BACKGROUND_STATUS_REFRESH_INTERVAL_MS = parseInt(
-  process.env.RECHARGE_STATUS_REFRESH_INTERVAL_MS || "30000",
-  10
-);
-const BACKGROUND_STATUS_REFRESH_MIN_AGE_MS = parseInt(
-  process.env.RECHARGE_STATUS_REFRESH_MIN_AGE_MS || "60000",
-  10
-);
-const BACKGROUND_STATUS_REFRESH_BATCH_SIZE = parseInt(
-  process.env.RECHARGE_STATUS_REFRESH_BATCH_SIZE || "10",
-  10
-);
-const RECHARGE_WALLET_PROMOTE_MIN_AGE_MS = parseInt(
-  process.env.RECHARGE_WALLET_PROMOTE_MIN_AGE_MS || "120000",
-  10
-);
+const readPositiveIntEnv = (name, fallback) => {
+  const value = parseInt(process.env[name] || "", 10);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
 
 /** Legacy recharge POST can exceed 10s when the provider is slow; timeouts caused false failures + refunds while A1 succeeded. */
 const A1TOPUP_RECHARGE_REQUEST_TIMEOUT_MS = parseInt(
   process.env.AITOPUP_RECHARGE_TIMEOUT_MS || "45000",
   10
 );
+// A status check is a short lookup: cap it well below the recharge timeout
+// so one hung check can't use up a serverless function's time limit.
+const A1TOPUP_STATUS_REQUEST_TIMEOUT_MS = readPositiveIntEnv(
+  "AITOPUP_STATUS_TIMEOUT_MS",
+  15000
+);
+
+// Longest time initiateRecharge can spend on one recharge: the recharge
+// request, one status check, then up to RECOVERY_POLL_ATTEMPTS recovery polls
+// (each status call can take up to the status timeout), the waits between
+// them, and 30s of slack. While this "lease" is active, the reconcile job and
+// GET /status leave the recharge alone, so they can't refund it while the
+// provider is still answering the first request.
+const RECOVERY_POLL_ATTEMPTS = Math.max(RECHARGE_STATUS_POLL_ATTEMPTS, 5);
+const PROVIDER_LEASE_MS =
+  A1TOPUP_RECHARGE_REQUEST_TIMEOUT_MS +
+  A1TOPUP_STATUS_REQUEST_TIMEOUT_MS * (RECOVERY_POLL_ATTEMPTS + 1) +
+  Math.max(RECHARGE_STATUS_POLL_DELAY_MS, 3000) * (RECOVERY_POLL_ATTEMPTS + 1) +
+  30000;
+
+// Opt-in in-process reconcile timer, for long-running hosts and local dev
+// only. Off by default: on serverless use the cron endpoint instead.
+const RECHARGE_RECONCILE_INTERVAL_MS = parseInt(
+  process.env.RECHARGE_RECONCILE_INTERVAL_MS || "0",
+  10
+);
+const RECHARGE_RECONCILE_MIN_INTERVAL_MS = 5000;
+
+// Connection errors that mean the request never reached the provider.
+const NOT_SENT_ERROR_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
 
 const CIRCLE_CODE_MAP = {
   ANDHRA_PRADESH: "AP",
@@ -543,27 +572,12 @@ const parseA1TopupLegacyResponse = (rawResponse) => {
   return { status: trimmed, message: trimmed, raw: trimmed };
 };
 
-const extractA1TopupStatus = (payload) => {
-  if (!payload || typeof payload !== "object") return "";
-  const candidates = [
-    payload.status,
-    payload.Status,
-    payload.STATUS,
-    payload.message,
-    payload.Message,
-    payload.response,
-  ];
-  const status = candidates.find(
-    (value) => value !== undefined && value !== null && value !== ""
-  );
-  return status ? status.toString() : "";
-};
-
-const isA1TopupSuccessStatus = (status) => /success/i.test(status || "");
-const isA1TopupPendingStatus = (status) =>
-  /(pending|inprocess|processing)/i.test(status || "");
-
-const callA1TopupRechargeEndpoint = async (params) => {
+/**
+ * POSTs to the provider API. options.timeoutMs overrides the recharge
+ * timeout and also sets a hard total deadline (axios's own timeout only
+ * fires when the socket goes quiet, so a slow trickle could outlast it).
+ */
+const callA1TopupRechargeEndpoint = async (params, options = {}) => {
   const legacyUrl = new URL(
     "/recharge/api",
     A1TOPUP_LEGACY_BASE_URL
@@ -576,12 +590,19 @@ const callA1TopupRechargeEndpoint = async (params) => {
   });
 
   const proxyAgent = getRechargeProxyAgent();
+  const overrideTimeoutMs =
+    Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : null;
   const axiosOptions = {
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
     },
-    timeout: A1TOPUP_RECHARGE_REQUEST_TIMEOUT_MS,
+    timeout: overrideTimeoutMs ?? A1TOPUP_RECHARGE_REQUEST_TIMEOUT_MS,
   };
+  if (overrideTimeoutMs) {
+    axiosOptions.signal = AbortSignal.timeout(overrideTimeoutMs);
+  }
 
   if (proxyAgent) {
     axiosOptions.httpAgent = proxyAgent;
@@ -599,23 +620,6 @@ const callA1TopupRechargeEndpoint = async (params) => {
 };
 
 const sleep = (ms = 1000) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const isRechargePending = (recharge) => {
-  if (!recharge) return false;
-  const status = (recharge.status || "").toString().toLowerCase();
-  return PENDING_RECHARGE_STATUSES.has(status);
-};
-
-const getRechargeAgeMs = (recharge) => {
-  if (!recharge) return 0;
-  const referenceDate =
-    recharge.rechargeInitiatedAt ||
-    recharge.paymentCompletedAt ||
-    recharge.updatedAt ||
-    recharge.createdAt;
-  if (!referenceDate) return 0;
-  return Date.now() - new Date(referenceDate).getTime();
-};
 
 const shouldPollStatusUpdates = (attemptsOverride, delayOverride) => {
   const attempts =
@@ -635,7 +639,15 @@ const shouldPollStatusUpdates = (attemptsOverride, delayOverride) => {
   );
 };
 
-const callA1TopupStatusEndpoint = async (orderId, mobileNumber) => {
+/**
+ * Asks the provider for one order's status. Uses the status timeout, or
+ * options.timeoutMs when that is smaller.
+ */
+const callA1TopupStatusEndpoint = async (
+  orderId,
+  mobileNumber,
+  options = {}
+) => {
   if (!orderId || !A1TOPUP_STATUS_ACTION) {
     return null;
   }
@@ -651,9 +663,19 @@ const callA1TopupStatusEndpoint = async (orderId, mobileNumber) => {
     service: A1TOPUP_STATUS_ACTION,
   };
 
-  return callA1TopupRechargeEndpoint(params);
+  const timeoutMs =
+    Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(options.timeoutMs, A1TOPUP_STATUS_REQUEST_TIMEOUT_MS)
+      : A1TOPUP_STATUS_REQUEST_TIMEOUT_MS;
+
+  return callA1TopupRechargeEndpoint(params, { timeoutMs });
 };
 
+/**
+ * One status check. Returns the applyProviderResponse result, or null when
+ * the provider could not be asked (treat null as "unknown").
+ * A status-phase failure is already finalized (refunded) when this returns.
+ */
 const tryResolveRechargeAfterVendorError = async (recharge, orderId) => {
   if (
     !A1TOPUP_STATUS_ACTION ||
@@ -662,35 +684,12 @@ const tryResolveRechargeAfterVendorError = async (recharge, orderId) => {
     return null;
   }
 
+  let rawStatusResponse;
   try {
-    const rawStatusResponse = await callA1TopupStatusEndpoint(
+    rawStatusResponse = await callA1TopupStatusEndpoint(
       orderId,
       recharge.mobileNumber
     );
-    if (!rawStatusResponse) {
-      return null;
-    }
-
-    const parsedStatusResponse =
-      parseA1TopupLegacyResponse(rawStatusResponse);
-    const statusOutcome = await applyProviderResponse(
-      recharge,
-      parsedStatusResponse,
-      {
-        source: "status_check_after_error",
-        orderId,
-      }
-    );
-
-    if (statusOutcome?.outcome === "success") {
-      return true;
-    }
-
-    if (statusOutcome?.outcome === "pending") {
-      return { outcome: "pending" };
-    }
-
-    return null;
   } catch (error) {
     console.error(
       "[A1Topup][StatusRecovery] Failed to verify recharge after vendor error:",
@@ -698,6 +697,16 @@ const tryResolveRechargeAfterVendorError = async (recharge, orderId) => {
     );
     return null;
   }
+  if (!rawStatusResponse) {
+    return null;
+  }
+
+  // Database errors from here propagate, so the caller never refunds on them.
+  return applyProviderResponse(
+    recharge,
+    parseA1TopupLegacyResponse(rawStatusResponse),
+    { source: "status_check_after_error", orderId, phase: "status" }
+  );
 };
 
 const buildVendorErrorResult = (recharge, parsedResponse, statusText = "") => {
@@ -788,182 +797,109 @@ const buildVendorErrorResult = (recharge, parsedResponse, statusText = "") => {
   };
 };
 
-/** 10% of recharge amount (₹) as coin value: 100 coins = ₹1 (same as withdrawal math). Idempotent per recharge._id. */
-const grantRechargeCoinBonusIfNeeded = async (rechargeId) => {
-  try {
-    const doc = await Recharge.findById(rechargeId);
-    if (!doc || doc.status !== "success") return;
-
-    const ref = `RECHARGE_BONUS_${doc._id}`;
-    const wallet = await CoinWallet.getOrCreateWallet(doc.userId);
-    const alreadyCredited = (wallet.transactions || []).some(
-      (t) => t.reference === ref
-    );
-    if (alreadyCredited) {
-      if (!doc.rechargeBonusGranted) {
-        doc.rechargeBonusGranted = true;
-        await doc.save();
-      }
-      return;
-    }
-    if (doc.rechargeBonusGranted) return;
-
-    const amount = Number(doc.amount) || 0;
-    if (amount <= 0) return;
-
-    const bonusRupees = Math.round(amount * 0.1 * 100) / 100;
-    const coins = Math.round(bonusRupees * 100);
-    if (coins <= 0) return;
-
-    await wallet.addCoins(
-      "recharge_bonus",
-      coins,
-      {
-        rechargeAmountRupees: amount,
-        bonusPercent: 10,
-        bonusValueRupees: bonusRupees,
-        equivalentRupeesLabel: `10% of ₹${amount} = ₹${bonusRupees} (${coins} coins at 100 coins/₹1)`,
-        rechargeId: doc._id.toString(),
-        mobileNumber: doc.mobileNumber,
-        operator: doc.operator,
-        rechargeType: doc.rechargeType,
-      },
-      ref
-    );
-
-    doc.rechargeBonusGranted = true;
-    doc.rechargeBonusCoins = coins;
-    await doc.save();
-
-    console.log(
-      `[Recharge][CoinBonus] +${coins} coins (₹${bonusRupees}) for user ${doc.userId} recharge ${doc._id} (₹${amount})`
-    );
-  } catch (err) {
-    console.error("[Recharge][CoinBonus] Failed to grant recharge coin bonus:", err.message);
-  }
-};
-
-const markRechargeSuccess = async (recharge, context = {}) => {
-  const now = new Date();
-  const reason = context.reason || "provider_success";
-  recharge.status = "success";
-  recharge.rechargeCompletedAt =
-    recharge.rechargeCompletedAt || context.completedAt || now;
-  if (context.orderId && !recharge.aiTopUpOrderId) {
-    recharge.aiTopUpOrderId = context.orderId;
-  }
-  if (context.transactionId && !recharge.aiTopUpTransactionId) {
-    recharge.aiTopUpTransactionId = context.transactionId;
-  }
-  if (context.providerResponse) {
-    recharge.aiTopUpResponse = context.providerResponse;
-    recharge.providerResponse = context.providerResponse;
-  }
-  if (typeof context.providerCommission === "number") {
-    recharge.providerCommission = context.providerCommission;
-  }
-  if (typeof context.providerBalance === "number") {
-    recharge.providerBalance = context.providerBalance;
-  }
-
-  await recharge.save();
-
-  if (!recharge.commissionDistributed) {
-    await distributeCommissions(recharge);
-  }
-
-  await grantRechargeCoinBonusIfNeeded(recharge._id);
-
-  // Send email receipt
-  try {
-    const user = await User.findOne({ userId: recharge.userId });
-    if (user && user.email) {
-      await sendMobileRechargeReceipt(
-        recharge.toObject(),
-        {
-          userId: user.userId,
-          firstName: user.firstName,
-          lastName: user.lastName,
-          email: user.email,
-          mobile: user.mobile,
-        }
-      );
-    }
-  } catch (emailError) {
-    console.error("Error sending mobile recharge receipt email:", emailError);
-    // Don't fail the recharge if email fails
-  }
-
-  console.log(
-    `[Recharge][AutoSuccess] ${reason} for ${recharge.mobileNumber} (₹${recharge.amount})`
-  );
-  return { outcome: "success", autoResolved: true };
-};
-
+/**
+ * Records one provider reply through the lifecycle service and returns
+ * { outcome: "success" | "failed" | "pending" | "unknown", ... }.
+ *
+ * context.phase: "initial" for the reply to the recharge request itself,
+ * "status" for a status check. A status-phase failure is finalized (and
+ * refunded) here; an initial-phase failure is not, so the caller can verify
+ * it with a status check first.
+ */
 const applyProviderResponse = async (
   recharge,
   parsedResponse,
   context = {}
 ) => {
-  const statusText = extractA1TopupStatus(parsedResponse);
+  const phase = context.phase === "initial" ? "initial" : "status";
   const sourceLabel = context.source || "recharge";
-  const contextOrderId = context.orderId;
+  const statusText = extractProviderStatusText(parsedResponse);
+  // Age since the recharge was sent (not updatedAt, which every check moves).
+  const sentAt =
+    recharge.rechargeInitiatedAt || recharge.paymentCompletedAt || recharge.createdAt;
+  const classification = classifyProviderStatus(parsedResponse, {
+    phase,
+    ageMs: sentAt ? Date.now() - new Date(sentAt).getTime() : undefined,
+  });
 
-  if (isA1TopupSuccessStatus(statusText)) {
-    const providerCommission = Number(
-      parsedResponse.commission ||
-        parsedResponse.commision ||
-        parsedResponse.providerCommission ||
-        0
+  if (classification === "success") {
+    const { won, recharge: current } = await finalizeRechargeSuccess(
+      recharge._id,
+      {
+        source: `provider_${sourceLabel}`,
+        providerResponse: parsedResponse,
+        transactionId:
+          parsedResponse.txid ||
+          parsedResponse.opid ||
+          recharge.aiTopUpTransactionId ||
+          "",
+        providerCommission: Number(
+          parsedResponse.commission ||
+            parsedResponse.commision ||
+            parsedResponse.providerCommission ||
+            0
+        ),
+        providerBalance: Number(
+          parsedResponse.balance ||
+            parsedResponse.walletBalance ||
+            parsedResponse.wallet_balance ||
+            parsedResponse.providerBalance ||
+            0
+        ),
+      }
     );
-    const providerBalance = Number(
-      parsedResponse.balance ||
-        parsedResponse.walletBalance ||
-        parsedResponse.wallet_balance ||
-        parsedResponse.providerBalance ||
-        0
-    );
-    await markRechargeSuccess(recharge, {
-      reason: `provider_${sourceLabel}`,
-      orderId:
-        parsedResponse.orderid ||
-        parsedResponse.orderId ||
-        contextOrderId ||
-        recharge.aiTopUpOrderId ||
-        recharge._id?.toString(),
-      transactionId:
-        parsedResponse.txid ||
-        parsedResponse.opid ||
-        recharge.aiTopUpTransactionId ||
-        "",
-      providerResponse: parsedResponse,
-      providerCommission,
-      providerBalance,
-    });
-    return { outcome: "success" };
+    if (!won && current && current.status !== "success") {
+      console.warn(
+        `[A1Topup][Recharge] Provider reports success (${sourceLabel}) but recharge ${recharge._id} is already ${current.status}; needs manual review`
+      );
+    }
+    return { outcome: "success", won, recharge: current, statusText };
   }
 
-  if (isA1TopupPendingStatus(statusText)) {
-    recharge.status = "processing";
-    recharge.aiTopUpResponse = parsedResponse;
-    recharge.providerResponse = parsedResponse;
-    await recharge.save();
-    console.log(
-      `[A1Topup][Recharge] Pending status (${sourceLabel}) for ${recharge.mobileNumber}: ${statusText}`
+  if (classification === "failed") {
+    const errorResult = buildVendorErrorResult(
+      recharge,
+      parsedResponse,
+      statusText
     );
+    if (phase === "initial") {
+      return { outcome: "failed", finalized: false, ...errorResult };
+    }
+    const failure = await finalizeRechargeFailure(
+      recharge._id,
+      errorResult.message,
+      { source: `provider_${sourceLabel}`, providerResponse: parsedResponse }
+    );
+    if (!failure.won && failure.recharge?.status === "success") {
+      console.warn(
+        `[A1Topup][Recharge] Provider reports failure (${sourceLabel}) but recharge ${recharge._id} is already success; needs manual review`
+      );
+    }
     return {
-      outcome: "pending",
-      vendorResponse: parsedResponse,
-      statusText,
+      outcome: "failed",
+      finalized: true,
+      won: failure.won,
+      refunded: failure.refunded,
+      recharge: failure.recharge,
+      ...errorResult,
     };
   }
 
-  return {
-    outcome: "error",
-    ...buildVendorErrorResult(recharge, parsedResponse, statusText),
-  };
+  // "pending" or "unknown": stay processing, no payout and no refund.
+  const stillOpen = await markRechargeProcessing(recharge._id, {
+    providerResponse: parsedResponse,
+  });
+  console.log(
+    `[A1Topup][Recharge] ${classification} status (${sourceLabel}) for ${recharge.mobileNumber}: ${statusText || "<no status>"}`
+  );
+  return { outcome: classification, stillOpen, statusText };
 };
 
+/**
+ * Polls the status endpoint. Returns the first final outcome ("success" or
+ * "failed", already recorded), otherwise "pending" if the provider said so,
+ * else "unknown".
+ */
 const pollPendingRechargeStatus = async (recharge, options = {}) => {
   const attempts =
     typeof options.attempts === "number"
@@ -977,244 +913,171 @@ const pollPendingRechargeStatus = async (recharge, options = {}) => {
     options.waitBeforeFirstAttempt ?? RECHARGE_STATUS_POLL_WAIT_FIRST;
 
   if (!shouldPollStatusUpdates(attempts, delay)) {
-    return { outcome: "pending" };
+    return { outcome: "unknown" };
   }
 
   const orderId =
     recharge.aiTopUpOrderId || recharge.orderId || recharge._id?.toString();
   if (!orderId) {
-    return { outcome: "pending" };
+    return { outcome: "unknown" };
   }
 
+  let lastOutcome = "unknown";
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    if (attempt === 1) {
-      if (waitBeforeFirstAttempt) {
-        await sleep(delay);
-      }
-    } else {
+    if (attempt > 1 || waitBeforeFirstAttempt) {
       await sleep(delay);
     }
 
+    let rawStatusResponse;
     try {
-      const rawStatusResponse = await callA1TopupStatusEndpoint(
+      rawStatusResponse = await callA1TopupStatusEndpoint(
         orderId,
         recharge.mobileNumber
       );
-      if (!rawStatusResponse) {
-        continue;
-      }
-      const parsedStatusResponse =
-        parseA1TopupLegacyResponse(rawStatusResponse);
-      const outcome = await applyProviderResponse(
-        recharge,
-        parsedStatusResponse,
-        { source: `status_poll#${attempt}`, orderId }
-      );
-      if (outcome.outcome === "success" || outcome.outcome === "error") {
-        return outcome;
-      }
     } catch (error) {
       console.error(
         `[A1Topup][Status] Poll attempt ${attempt} failed for ${recharge.mobileNumber}:`,
         error.response?.data || error.message
       );
+      continue;
+    }
+    if (!rawStatusResponse) {
+      continue;
+    }
+
+    const outcome = await applyProviderResponse(
+      recharge,
+      parseA1TopupLegacyResponse(rawStatusResponse),
+      { source: `status_poll#${attempt}`, orderId, phase: "status" }
+    );
+    if (outcome.outcome === "success" || outcome.outcome === "failed") {
+      return outcome;
+    }
+    if (outcome.outcome === "pending") {
+      lastOutcome = "pending";
+    }
+    if (outcome.stillOpen === false) {
+      // Finished elsewhere (another request or an admin); stop polling.
+      break;
     }
   }
 
-  const walletFallback = await tryPromoteRechargeUsingWallet(recharge, {
-    minAgeMs: Math.max(
-      options.minAgeMs || 0,
-      RECHARGE_WALLET_PROMOTE_MIN_AGE_MS
-    ),
-  });
-  if (
-    walletFallback.outcome === "success" ||
-    walletFallback.outcome === "error"
-  ) {
-    return walletFallback;
-  }
-
-  return { outcome: "pending" };
+  return { outcome: lastOutcome };
 };
 
 /**
  * If the HTTP request to A1 fails (timeout, ECONNRESET, etc.), the recharge may still
- * complete on their side. Verify via status + polling before failing/refunding.
+ * complete on their side. Verify via status + polling; never refund on an unclear answer.
+ * Returns { outcome: "success" | "failed" | "pending" | "unknown", ... }.
  */
 const recoverRechargeAfterProviderRequestFailure = async (recharge, orderId) => {
-  const attempts = Math.max(RECHARGE_STATUS_POLL_ATTEMPTS, 5);
+  const attempts = RECOVERY_POLL_ATTEMPTS;
   const delay = Math.max(RECHARGE_STATUS_POLL_DELAY_MS, 3000);
 
   if (!orderId) {
-    return { outcome: "unrecoverable" };
+    return { outcome: "unknown" };
   }
 
-  const statusRecovery = await tryResolveRechargeAfterVendorError(
+  const statusResult = await tryResolveRechargeAfterVendorError(
     recharge,
     orderId
   );
-  if (statusRecovery === true) {
-    return { outcome: "success" };
+  if (
+    statusResult?.outcome === "success" ||
+    statusResult?.outcome === "failed"
+  ) {
+    return statusResult;
+  }
+  if (statusResult?.stillOpen === false) {
+    return statusResult;
   }
 
-  const pollOptions = {
+  const pollOutcome = await pollPendingRechargeStatus(recharge, {
     attempts,
     delay,
     waitBeforeFirstAttempt: true,
+  });
+  if (pollOutcome.outcome === "success" || pollOutcome.outcome === "failed") {
+    return pollOutcome;
+  }
+  return {
+    outcome:
+      pollOutcome.outcome === "pending" || statusResult?.outcome === "pending"
+        ? "pending"
+        : "unknown",
   };
-
-  if (statusRecovery?.outcome === "pending") {
-    const pollOutcome = await pollPendingRechargeStatus(recharge, pollOptions);
-    if (pollOutcome.outcome === "success") {
-      return { outcome: "success" };
-    }
-    if (pollOutcome.outcome === "error") {
-      return { outcome: "error", pollOutcome };
-    }
-    return { outcome: "pending" };
-  }
-
-  const pollOutcome = await pollPendingRechargeStatus(recharge, pollOptions);
-  if (pollOutcome.outcome === "success") {
-    return { outcome: "success" };
-  }
-  if (pollOutcome.outcome === "error") {
-    return { outcome: "error", pollOutcome };
-  }
-  return { outcome: "pending" };
 };
 
-const maybeRefreshRechargeStatus = async (recharge, options = {}) => {
-  if (!isRechargePending(recharge)) {
-    return;
-  }
-
-  const minAgeMs = options.minAgeMs ?? 2000;
-  if (getRechargeAgeMs(recharge) < minAgeMs) {
-    return;
-  }
-
-  const pollOptions = {
-    attempts: options.attempts ?? 1,
-    delay: options.delay ?? 2000,
-    waitBeforeFirstAttempt: options.waitBeforeFirstAttempt ?? false,
-    minAgeMs: options.minAgeMs,
-  };
-
-  await pollPendingRechargeStatus(recharge, pollOptions);
-};
-
-const tryPromoteRechargeUsingWallet = async (recharge, options = {}) => {
-  const minAge =
-    typeof options.minAgeMs === "number" && options.minAgeMs > 0
-      ? options.minAgeMs
-      : RECHARGE_WALLET_PROMOTE_MIN_AGE_MS;
-
-  if (!isRechargePending(recharge)) {
-    return { outcome: recharge.status === "success" ? "success" : "pending" };
-  }
-
-  if (getRechargeAgeMs(recharge) < minAge) {
-    return { outcome: "pending" };
-  }
-
-  try {
-    const rechargeWallet = await RechargeWallet.getOrCreateWallet(
-      recharge.userId
-    );
-    if (!rechargeWallet || !Array.isArray(rechargeWallet.transactions)) {
-      return { outcome: "pending" };
-    }
-
-    const debitRef = `RECHARGE_WALLET_${recharge._id}`;
-    const refundRef = `RECHARGE_WALLET_REFUND_${recharge._id}`;
-    const debitTxn = rechargeWallet.transactions.find(
-      (txn) => txn?.reference === debitRef
-    );
-    if (!debitTxn) {
-      return { outcome: "pending" };
-    }
-    const refundTxn = rechargeWallet.transactions.find(
-      (txn) => txn?.reference === refundRef
-    );
-    if (refundTxn) {
-      return { outcome: "pending" };
-    }
-
-    await markRechargeSuccess(recharge, {
-      reason: "wallet_confirmation",
-      completedAt: debitTxn.createdAt || new Date(),
-    });
-    return { outcome: "success", autoResolved: true };
-  } catch (error) {
-    console.error(
-      "[Recharge][WalletPromotion] Failed to promote via wallet evidence:",
-      error.message
-    );
-    return { outcome: "pending" };
-  }
-};
-
-const refreshOldPendingRecharges = async () => {
-  try {
-    if (!shouldPollStatusUpdates(1, RECHARGE_STATUS_POLL_DELAY_MS)) {
-      return;
-    }
-
-    const oldestPending = await Recharge.find({
-      status: { $in: Array.from(PENDING_RECHARGE_STATUSES) },
-      updatedAt: {
-        $lt: new Date(
-          Date.now() - Math.max(BACKGROUND_STATUS_REFRESH_MIN_AGE_MS, 10000)
-        ),
-      },
-    })
-      .sort({ updatedAt: 1 })
-      .limit(Math.max(BACKGROUND_STATUS_REFRESH_BATCH_SIZE, 1));
-
-    if (oldestPending.length === 0) {
-      return;
-    }
-
-    await Promise.allSettled(
-      oldestPending.map((recharge) =>
-        pollPendingRechargeStatus(recharge, {
-          attempts: 1,
-          delay: RECHARGE_STATUS_POLL_DELAY_MS,
-          waitBeforeFirstAttempt: false,
-        })
-      )
-    );
-  } catch (error) {
-    console.error(
-      "[A1Topup][Status] Background refresh failed:",
-      error.message
-    );
-  }
-};
-
-let backgroundStatusIntervalStarted = false;
-const startBackgroundStatusRefresh = () => {
+/**
+ * The reconciler's checkStatus callback: asks the provider once about this
+ * recharge and records the answer (status phase), so a reported failure is
+ * finalized and refunded here. Returns { outcome }. Never throws: provider,
+ * network and database problems are logged and return "unknown".
+ * It doesn't look at the provider lease or wait: the reconciler decides
+ * which recharges to check and when.
+ */
+const checkRechargeWithProvider = async (recharge, options = {}) => {
   if (
-    backgroundStatusIntervalStarted ||
-    BACKGROUND_STATUS_REFRESH_INTERVAL_MS <= 0 ||
-    !shouldPollStatusUpdates(1, RECHARGE_STATUS_POLL_DELAY_MS)
+    !recharge?._id ||
+    !A1TOPUP_STATUS_ACTION ||
+    A1TOPUP_STATUS_ACTION.toLowerCase() === "disabled"
   ) {
-    return;
+    return { outcome: "unknown" };
   }
 
-  backgroundStatusIntervalStarted = true;
-  const intervalRef = setInterval(
-    refreshOldPendingRecharges,
-    BACKGROUND_STATUS_REFRESH_INTERVAL_MS
-  );
+  const orderId =
+    recharge.aiTopUpOrderId || recharge.orderId || recharge._id.toString();
 
-  if (typeof intervalRef.unref === "function") {
-    intervalRef.unref();
+  try {
+    const rawStatusResponse = await callA1TopupStatusEndpoint(
+      orderId,
+      recharge.mobileNumber,
+      { timeoutMs: options.timeoutMs }
+    );
+    if (!rawStatusResponse) {
+      return { outcome: "unknown" };
+    }
+
+    const result = await applyProviderResponse(
+      recharge,
+      parseA1TopupLegacyResponse(rawStatusResponse),
+      { source: "reconcile", orderId, phase: "status" }
+    );
+    return { outcome: result?.outcome || "unknown" };
+  } catch (error) {
+    console.error(
+      `[A1Topup][Reconcile] Status check failed for recharge ${recharge._id}:`,
+      error.code === "ERR_CANCELED" ? "timed out" : error.code || error.message
+    );
+    return { outcome: "unknown" };
   }
 };
 
-startBackgroundStatusRefresh();
+const getReconcileJobOptions = () => ({
+  checkStatus: checkRechargeWithProvider,
+  limit: readPositiveIntEnv("RECHARGE_RECONCILE_LIMIT", 25),
+  // 6s leaves room for a cold start and the DB connect inside Vercel
+  // Hobby's 10s function limit.
+  budgetMs: readPositiveIntEnv("RECHARGE_RECONCILE_BUDGET_MS", 6000),
+});
+
+// Opt-in only (RECHARGE_RECONCILE_INTERVAL_MS > 0): for a long-running host
+// or local dev. Serverless deployments call the cron endpoint instead. Runs
+// that overlap with the cron endpoint or another instance are safe: the
+// reconciler's global lock lets only one run work at a time.
+if (RECHARGE_RECONCILE_INTERVAL_MS > 0) {
+  const intervalMs = Math.max(
+    RECHARGE_RECONCILE_INTERVAL_MS,
+    RECHARGE_RECONCILE_MIN_INTERVAL_MS
+  );
+  const reconcileTimer = setInterval(() => {
+    reconcileRecharges(getReconcileJobOptions()).catch((error) =>
+      console.error("[Recharge][Reconcile] Scheduled run failed:", error.message)
+    );
+  }, intervalMs);
+  reconcileTimer.unref?.();
+  console.log(`[Recharge][Reconcile] In-process timer every ${intervalMs}ms`);
+}
 
 const MINIMUM_PLAN_REQUEST_AMOUNT = "10";
 
@@ -1580,91 +1443,6 @@ export const calculateCommissions = (operator, amount) => {
   };
 };
 
-/**
- * Distribute commissions to admin and user wallets
- */
-const distributeCommissions = async (recharge) => {
-  try {
-    // Distribute admin commission
-    const adminUser = await User.findOne({ role: "admin" });
-    if (adminUser && recharge.adminCommission > 0) {
-      let adminWallet = await Wallet.findOne({ userId: adminUser.userId });
-      if (!adminWallet) {
-        adminWallet = new Wallet({
-          userId: adminUser.userId,
-          balance: 0,
-          totalEarned: 0,
-        });
-      }
-
-      adminWallet.balance += recharge.adminCommission;
-      adminWallet.totalEarned += recharge.adminCommission;
-      adminWallet.passiveIncome += recharge.adminCommission;
-
-      adminWallet.transactions.push({
-        type: "commission",
-        amount: recharge.adminCommission,
-        description: `Recharge commission from ${recharge.mobileNumber} (${recharge.operator}) - ₹${recharge.amount}`,
-        status: "completed",
-        reference: `RECHARGE_ADMIN_COMM_${recharge._id}`,
-        incomeType: "recharge_commission",
-        createdAt: new Date(),
-      });
-
-      await adminWallet.save();
-      console.log(
-        `✅ Admin commission distributed: ₹${recharge.adminCommission}`
-      );
-    }
-
-    // If discount was applied upfront, skip user commission distribution
-    if (recharge.discountApplied) {
-      recharge.commissionDistributed = true;
-      await recharge.save();
-      return true;
-    }
-
-    // Distribute user commission
-    if (recharge.userCommission > 0) {
-      let userWallet = await Wallet.findOne({ userId: recharge.userId });
-      if (!userWallet) {
-        userWallet = new Wallet({
-          userId: recharge.userId,
-          balance: 0,
-          totalEarned: 0,
-        });
-      }
-
-      userWallet.balance += recharge.userCommission;
-      userWallet.totalEarned += recharge.userCommission;
-      userWallet.activeIncome += recharge.userCommission;
-
-      userWallet.transactions.push({
-        type: "commission",
-        amount: recharge.userCommission,
-        description: `Recharge commission from your recharge - ₹${recharge.amount} (${recharge.operator})`,
-        status: "completed",
-        reference: `RECHARGE_USER_COMM_${recharge._id}`,
-        incomeType: "recharge_commission",
-        createdAt: new Date(),
-      });
-
-      await userWallet.save();
-      console.log(
-        `✅ User commission distributed: ₹${recharge.userCommission}`
-      );
-    }
-
-    recharge.commissionDistributed = true;
-    await recharge.save();
-
-    return true;
-  } catch (error) {
-    console.error("Error distributing commissions:", error);
-    return false;
-  }
-};
-
 // ==================== API Endpoints ====================
 
 /**
@@ -1949,6 +1727,8 @@ export const initiateRecharge = async (req, res) => {
 
     // Create recharge record
     const recharge = new Recharge({
+      // Marks recharges made by the new flow; only these are auto-checked.
+      lifecycleVersion: 2,
       userId,
       mobileNumber,
       operator,
@@ -1987,8 +1767,31 @@ export const initiateRecharge = async (req, res) => {
     // If paying from wallet (manual mode)
     // Use RechargeWallet (separate from main wallet - no active/passive income)
     if (paymentMethod === "wallet") {
-      const rechargeWallet = await RechargeWallet.getOrCreateWallet(userId);
-      if (!rechargeWallet || (rechargeWallet.balance || 0) < netAmount) {
+      const roundedAmount = Math.round(netAmount * 100) / 100;
+      const refundDescription = `Refund for failed recharge ${mobileNumber} (${operator})`;
+
+      // Balance check and deduction happen in one database update, so two
+      // requests at the same moment can't both spend the same money.
+      const rechargeWallet = await debitRechargeWallet({
+        userId,
+        amount: roundedAmount,
+        totals: { totalSpent: 1 },
+        txn: {
+          type: "recharge_payment",
+          description:
+            discountAmount > 0
+              ? `Recharge payment for ${mobileNumber} (${operator}) - ₹${originalAmount.toFixed(
+                  2
+                )} (-₹${discountAmount.toFixed(
+                  2
+                )} discount, ${discountPercentage}% off)`
+              : `Recharge payment for ${mobileNumber} (${operator})`,
+          reference: `RECHARGE_WALLET_${recharge._id}`,
+          rechargeId: recharge._id,
+        },
+      });
+
+      if (!rechargeWallet) {
         recharge.status = "failed";
         recharge.failureReason = "Insufficient recharge wallet balance";
         await recharge.save();
@@ -1999,85 +1802,97 @@ export const initiateRecharge = async (req, res) => {
         });
       }
 
-      // Deduct from recharge wallet (separate from main wallet)
-      const roundedAmount = Math.round(netAmount * 100) / 100;
-      rechargeWallet.balance =
-        Math.round((rechargeWallet.balance - roundedAmount) * 100) / 100;
-      rechargeWallet.totalSpent =
-        Math.round((rechargeWallet.totalSpent + roundedAmount) * 100) / 100;
-      rechargeWallet.transactions.push({
-        type: "recharge_payment",
-        amount: roundedAmount,
-        description:
-          discountAmount > 0
-            ? `Recharge payment for ${mobileNumber} (${operator}) - ₹${originalAmount.toFixed(
-                2
-              )} (-₹${discountAmount.toFixed(
-                2
-              )} discount, ${discountPercentage}% off)`
-            : `Recharge payment for ${mobileNumber} (${operator})`,
-        status: "completed",
-        reference: `RECHARGE_WALLET_${recharge._id}`,
-        rechargeId: recharge._id,
-        createdAt: new Date(),
-      });
-      await rechargeWallet.save();
-
-      // Mark as paid and process recharge with provider
-      recharge.status = "payment_success";
-      recharge.paymentCompletedAt = new Date();
-      recharge.paymentMethod = "wallet";
-      await recharge.save();
-
-      const rechargeResult = await processRechargeWithA1Topup(recharge);
-
-      // Check if processRechargeWithA1Topup returned an error object
-      if (rechargeResult && rechargeResult.success === false) {
-        // Refund recharge wallet on provider failure (separate from main wallet)
-        const refundWallet = await RechargeWallet.getOrCreateWallet(userId);
-        if (refundWallet) {
-          refundWallet.balance =
-            Math.round((refundWallet.balance + roundedAmount) * 100) / 100;
-          refundWallet.totalRefunded =
-            Math.round((refundWallet.totalRefunded + roundedAmount) * 100) /
-            100;
-          refundWallet.totalSpent = Math.max(
-            0,
-            Math.round((refundWallet.totalSpent - roundedAmount) * 100) / 100
-          );
-          refundWallet.transactions.push({
-            type: "recharge_refund",
-            amount: roundedAmount,
-            description: `Refund for failed recharge ${mobileNumber} (${operator})`,
-            status: "completed",
-            reference: `RECHARGE_WALLET_REFUND_${recharge._id}`,
-            rechargeId: recharge._id,
-            createdAt: new Date(),
-          });
-          await refundWallet.save();
-        }
-
-        await handleFailedRecharge(
-          recharge,
-          rechargeResult.message || "Provider recharge failed"
+      // Mark as paid, only if nothing closed the recharge meanwhile, and take
+      // the provider lease so other status checks wait for this request.
+      let claimed;
+      try {
+        claimed = await Recharge.updateOne(
+          { _id: recharge._id, status: { $in: OPEN_RECHARGE_STATUSES } },
+          {
+            $set: {
+              status: "payment_success",
+              paymentCompletedAt: new Date(),
+              paymentMethod: "wallet",
+              providerLeaseUntil: new Date(Date.now() + PROVIDER_LEASE_MS),
+            },
+          }
         );
+      } catch (saveError) {
+        // The provider was never called, so fail it and give the money back.
+        await finalizeRechargeFailure(recharge._id, "Could not start recharge", {
+          refundDescription,
+          source: "initiate",
+        }).catch((refundError) =>
+          console.error(
+            `[Recharge][Initiate] Refund after save error failed for ${recharge._id}:`,
+            refundError.message
+          )
+        );
+        throw saveError;
+      }
 
-        // Return 400 for vendor errors (business errors), not 500 (server errors)
-        return res.status(400).json({
+      if (!claimed.matchedCount) {
+        // Closed before the provider was called (e.g. by an admin): the
+        // recharge was never sent, so return the money.
+        const refunded = await settleFailedRecharge(recharge, refundDescription);
+        return res.status(409).json({
           success: false,
-          message: rechargeResult.message || "Recharge failed",
-          error: rechargeResult.errorCode || "VENDOR_ERROR",
-          vendorResponse: rechargeResult.vendorResponse || null,
+          message: refunded
+            ? "This recharge was closed before it could be sent. The amount has been returned to your wallet."
+            : "This recharge was closed before it could be sent. If the amount is not back in your wallet, please contact support.",
+          error: "RECHARGE_CLOSED",
         });
       }
 
-      // Success case
+      let rechargeResult;
+      let current;
+      let failureMessage = "";
+      let failureCode = "";
+      try {
+        rechargeResult = await processRechargeWithA1Topup(recharge);
+
+        if (rechargeResult?.success === false && rechargeResult.definite) {
+          // Definite failure: mark failed and refund, unless another request
+          // already finished this recharge (then report what it decided).
+          failureMessage = rechargeResult.message || "Recharge failed";
+          failureCode = rechargeResult.errorCode || "VENDOR_ERROR";
+          ({ recharge: current } = await finalizeRechargeFailure(
+            recharge._id,
+            failureMessage,
+            { refundDescription, source: "initiate" }
+          ));
+        } else {
+          current = await Recharge.findById(recharge._id);
+        }
+      } finally {
+        // Done talking to the provider: other status checks may poll it now.
+        await Recharge.updateOne(
+          { _id: recharge._id },
+          { $unset: { providerLeaseUntil: 1 } }
+        ).catch((leaseError) =>
+          console.error(
+            `[Recharge][Initiate] Could not release lease for ${recharge._id}:`,
+            leaseError.message
+          )
+        );
+      }
+
+      const currentStatus = current?.status || "processing";
+      if (["failed", "refunded", "cancelled"].includes(currentStatus)) {
+        // Return 400 for vendor errors (business errors), not 500 (server errors)
+        return res.status(400).json({
+          success: false,
+          message: failureMessage || current?.failureReason || "Recharge failed",
+          error: failureCode || "VENDOR_ERROR",
+        });
+      }
+
       return res.status(200).json({
         success: true,
         message: "Recharge initiated successfully",
         data: {
           rechargeId: recharge._id,
-          status: recharge.status,
+          status: currentStatus,
           originalAmount,
           discountAmount,
           netAmount: roundedAmount,
@@ -2110,11 +1925,34 @@ export const initiateRecharge = async (req, res) => {
  * For postpaid: tries both REST API and legacy API sequentially
  * For prepaid: uses REST API (working)
  */
+const toDefiniteFailure = (result) => ({
+  success: false,
+  definite: true,
+  errorCode: result?.errorCode || "VENDOR_ERROR",
+  message: result?.message || "Recharge failed",
+});
+
 const processRechargeWithA1Topup = async (recharge) => {
+  // Returns true (success, or still processing: never refund) or
+  // { success: false, definite: true, ... } when the recharge surely did not happen.
+  let providerRequestSent = false;
   try {
-    recharge.status = "processing";
-    recharge.rechargeInitiatedAt = new Date();
-    await recharge.save();
+    const orderId =
+      recharge.aiTopUpOrderId ||
+      `ORD-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+    recharge.aiTopUpOrderId = orderId;
+
+    const stillOpen = await markRechargeProcessing(recharge._id, {
+      extraSet: { rechargeInitiatedAt: new Date(), aiTopUpOrderId: orderId },
+    });
+    if (!stillOpen) {
+      return {
+        success: false,
+        definite: true,
+        errorCode: "RECHARGE_NOT_OPEN",
+        message: "Recharge is no longer open",
+      };
+    }
 
     const operatorDirectory =
       recharge.rechargeType === "postpaid"
@@ -2189,11 +2027,6 @@ const processRechargeWithA1Topup = async (recharge) => {
         : resolveCircleParam(recharge.circleCode) ||
           resolveCircleParam(recharge.circle) ||
           resolveCircleParam(recharge.circleLabel);
-
-    const orderId =
-      recharge.aiTopUpOrderId ||
-      `ORD-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
-    recharge.aiTopUpOrderId = orderId;
 
     // Build params as per A1Topup official API: username, pwd, operatorcode, number, amount, orderid, format
     // circlecode only if we have a valid numeric mapping
@@ -2307,65 +2140,58 @@ const processRechargeWithA1Topup = async (recharge) => {
       )
     );
 
+    providerRequestSent = true;
     const rawProviderResponse = await callA1TopupRechargeEndpoint(params);
     const parsedResponse = parseA1TopupLegacyResponse(rawProviderResponse);
     const outcome = await applyProviderResponse(recharge, parsedResponse, {
       source: "initial",
       orderId,
+      phase: "initial",
     });
 
     if (outcome.outcome === "success") {
       return true;
     }
 
-    if (outcome.outcome === "error") {
-      const statusRecovery = await tryResolveRechargeAfterVendorError(
+    if (outcome.outcome === "failed") {
+      // The provider refused the request. Check the status once before refunding.
+      const statusResult = await tryResolveRechargeAfterVendorError(
         recharge,
         orderId
       );
-
-      if (statusRecovery === true) {
+      if (statusResult?.outcome === "success") {
         return true;
       }
-
-      if (statusRecovery?.outcome === "pending") {
-        const recoveryPollOutcome = await pollPendingRechargeStatus(recharge);
-        if (recoveryPollOutcome.outcome === "success") {
-          return true;
-        }
-        if (recoveryPollOutcome.outcome === "error") {
-          return {
-            success: false,
-            errorCode: recoveryPollOutcome.errorCode,
-            message: recoveryPollOutcome.message,
-            vendorResponse: recoveryPollOutcome.vendorResponse,
-          };
-        }
+      if (statusResult?.outcome !== "pending") {
+        // Status failed (already finalized) or unclear: the refusal stands.
+        return toDefiniteFailure(outcome);
       }
-
-      return {
-        success: false,
-        errorCode: outcome.errorCode,
-        message: outcome.message,
-        vendorResponse: outcome.vendorResponse,
-      };
     }
 
+    // Pending or unclear: keep checking, but only an explicit failure fails it.
     const pollOutcome = await pollPendingRechargeStatus(recharge);
-    if (pollOutcome.outcome === "success") {
-      return true;
+    if (pollOutcome.outcome === "failed") {
+      return toDefiniteFailure(pollOutcome);
     }
-    if (pollOutcome.outcome === "error") {
-      return {
-        success: false,
-        errorCode: pollOutcome.errorCode,
-        message: pollOutcome.message,
-        vendorResponse: pollOutcome.vendorResponse,
-      };
-    }
-
     return true;
   } catch (error) {
+    if (!providerRequestSent || NOT_SENT_ERROR_CODES.has(error?.code)) {
+      // Never reached the provider, so the recharge surely did not happen.
+      console.error(
+        `[A1Topup][Recharge] Not sent to provider (${recharge._id}):`,
+        error.message
+      );
+      return {
+        success: false,
+        definite: true,
+        errorCode: "VENDOR_API_ERROR",
+        // Connection errors would expose the provider/proxy host: keep them generic.
+        message: NOT_SENT_ERROR_CODES.has(error?.code)
+          ? "Recharge service is temporarily unavailable. Please try again in a few minutes."
+          : error.message || "Recharge failed",
+      };
+    }
+
     const orderId =
       recharge.aiTopUpOrderId ||
       recharge.orderId ||
@@ -2378,127 +2204,112 @@ const processRechargeWithA1Topup = async (recharge) => {
     );
 
     // Timeout / network errors: response never arrived but A1 may have processed the recharge.
-    if (orderId) {
-      try {
-        const recovery = await recoverRechargeAfterProviderRequestFailure(
-          recharge,
-          orderId
-        );
-        if (recovery.outcome === "success") {
-          console.log(
-            `[A1Topup][Recharge] Recovered via status after request error for order ${orderId}`
-          );
-          return true;
-        }
-        if (recovery.outcome === "error" && recovery.pollOutcome) {
-          return {
-            success: false,
-            errorCode: recovery.pollOutcome.errorCode,
-            message: recovery.pollOutcome.message,
-            vendorResponse: recovery.pollOutcome.vendorResponse,
-          };
-        }
-        if (recovery.outcome === "pending") {
-          recharge.status = "processing";
-          recharge.failureReason = undefined;
-          const prev =
-            recharge.aiTopUpResponse &&
-            typeof recharge.aiTopUpResponse === "object"
-              ? recharge.aiTopUpResponse
-              : {};
-          recharge.aiTopUpResponse = {
+    let recovery = { outcome: "unknown" };
+    try {
+      recovery = await recoverRechargeAfterProviderRequestFailure(
+        recharge,
+        orderId
+      );
+    } catch (recoveryErr) {
+      console.error(
+        "[A1Topup][Recharge] Status recovery after request error failed:",
+        recoveryErr.message
+      );
+    }
+
+    if (recovery.outcome === "success") {
+      console.log(
+        `[A1Topup][Recharge] Recovered via status after request error for order ${orderId}`
+      );
+      return true;
+    }
+    if (recovery.outcome === "failed") {
+      // The provider explicitly failed it; already marked failed and refunded.
+      return toDefiniteFailure(recovery);
+    }
+
+    // Unclear: leave it processing for a later status check. Never refund here.
+    try {
+      const latest = await Recharge.findById(recharge._id)
+        .select("aiTopUpResponse")
+        .lean();
+      const prev =
+        latest?.aiTopUpResponse &&
+        typeof latest.aiTopUpResponse === "object" &&
+        !Array.isArray(latest.aiTopUpResponse)
+          ? latest.aiTopUpResponse
+          : {};
+      await markRechargeProcessing(recharge._id, {
+        extraSet: {
+          aiTopUpResponse: {
             ...prev,
             pendingVerification: true,
             requestError: error.message,
             requestErrorCode: error.code || null,
-          };
-          await recharge.save();
-          console.warn(
-            `[A1Topup][Recharge] Ambiguous after request error; left processing for order ${orderId} (no auto-refund)`
-          );
-          return true;
-        }
-      } catch (recoveryErr) {
-        console.error(
-          "[A1Topup][Recharge] Status recovery after request error failed:",
-          recoveryErr.message
-        );
-      }
-    }
-
-    const providerError = error.response?.data;
-    const errorMessage =
-      providerError?.message ||
-      providerError?.error_code ||
-      error.message ||
-      "Recharge failed";
-
-    return {
-      success: false,
-      errorCode: "VENDOR_API_ERROR",
-      message: errorMessage,
-      vendorResponse: providerError || null,
-    };
-  }
-};
-
-/**
- * Handle failed recharge and initiate refund
- */
-const handleFailedRecharge = async (recharge, reason) => {
-  try {
-    recharge.status = "failed";
-    recharge.failureReason = reason;
-    recharge.rechargeCompletedAt = new Date();
-    await recharge.save();
-
-    // Note: Refunds for wallet payments are handled in initiateRecharge
-    // This function just marks the recharge as failed
-      console.log(
-      `❌ Recharge failed: ₹${recharge.amount} for ${recharge.mobileNumber} - ${reason}`
+          },
+        },
+      });
+    } catch (markError) {
+      console.error(
+        `[A1Topup][Recharge] Could not record pending verification for ${recharge._id}:`,
+        markError.message
       );
-  } catch (error) {
-    console.error(
-      "Error handling failed recharge:",
-      error.response?.data || error.message
+    }
+    console.warn(
+      `[A1Topup][Recharge] Ambiguous after request error; left processing for order ${orderId} (no auto-refund)`
     );
-    recharge.adminNotes = `Failed to update recharge status: ${error.message}`;
-    await recharge.save();
+    return true;
   }
 };
 
 /**
- * Check recharge status
+ * Check recharge status. The only GET that may ask the provider: for an open
+ * recharge it runs one rate-limited check (skipped while the initiating
+ * request holds the provider lease) so a user waiting on the result page
+ * gets an answer without waiting for the reconcile job.
  */
 export const checkRechargeStatus = async (req, res) => {
   try {
     const { rechargeId } = req.params;
     const userId = req.user.userId;
+    const notFound = () =>
+      res.status(404).json({
+        success: false,
+        message: "Recharge transaction not found",
+      });
 
-    const recharge = await Recharge.findOne({
+    if (!mongoose.Types.ObjectId.isValid(rechargeId)) {
+      return notFound();
+    }
+
+    let recharge = await Recharge.findOne({
       _id: rechargeId,
       userId: userId,
     });
 
     if (!recharge) {
-      return res.status(404).json({
-        success: false,
-        message: "Recharge transaction not found",
-      });
+      return notFound();
     }
 
     try {
-      await maybeRefreshRechargeStatus(recharge, {
-        minAgeMs: 3000,
-        attempts: 1,
-        delay: 1500,
-        waitBeforeFirstAttempt: false,
+      // Re-reads the recharge; checks the provider only if it is open, not
+      // leased, and wasn't checked in the last 10s.
+      recharge = await reconcileOneRecharge(recharge._id, {
+        checkStatus: checkRechargeWithProvider,
+        minIntervalMs: 10000,
+        timeoutMs: 8000,
       });
     } catch (statusError) {
+      // Answer with what is stored; the reconcile job will retry.
       console.error(
         "[Recharge][Status Check] Failed to refresh status:",
         statusError.message
       );
+    }
+
+    if (!recharge) {
+      // Deleted between the two reads.
+      return notFound();
     }
 
     return res.status(200).json({
@@ -2528,28 +2339,11 @@ export const getRechargeHistory = async (req, res) => {
       query.status = status;
     }
 
+    // Read only: open recharges are resolved by the reconcile job.
     const recharges = await Recharge.find(query)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(parseInt(limit));
-
-    const pendingRefreshTargets = recharges
-      .filter((recharge) => isRechargePending(recharge))
-      .filter((recharge) => getRechargeAgeMs(recharge) > 5000)
-      .slice(0, 3);
-
-    if (pendingRefreshTargets.length > 0) {
-      await Promise.allSettled(
-        pendingRefreshTargets.map((recharge) =>
-          maybeRefreshRechargeStatus(recharge, {
-            minAgeMs: 5000,
-            attempts: 1,
-            delay: 1500,
-            waitBeforeFirstAttempt: false,
-          })
-        )
-      );
-    }
 
     const total = await Recharge.countDocuments(query);
 
@@ -2634,9 +2428,6 @@ export const getRechargeWalletTransactions = async (req, res) => {
 };
 
 export const transferRechargeBalance = async (req, res) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
   try {
     const senderId = req.user.userId;
     const {
@@ -2646,10 +2437,19 @@ export const transferRechargeBalance = async (req, res) => {
       note = "",
     } = req.body;
 
+    // Only plain strings reach the database query (blocks {"$ne": ...} tricks).
+    if (
+      typeof recipientUserId !== "string" ||
+      !["string", "number"].includes(typeof recipientMobile)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid recipient.",
+      });
+    }
+
     const parsedAmount = Number(amount);
     if (!Number.isFinite(parsedAmount)) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(400).json({
         success: false,
         message: "Invalid amount.",
@@ -2658,8 +2458,6 @@ export const transferRechargeBalance = async (req, res) => {
 
     const normalizedAmount = Math.round(parsedAmount * 100) / 100;
     if (normalizedAmount <= 0) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(400).json({
         success: false,
         message: "Amount must be greater than zero.",
@@ -2668,15 +2466,13 @@ export const transferRechargeBalance = async (req, res) => {
 
     const sender = await User.findOne({ userId: senderId });
     if (!sender) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(404).json({
         success: false,
         message: "Sender not found.",
       });
     }
 
-    const sanitizedMobile = (recipientMobile || "").replace(/\D/g, "");
+    const sanitizedMobile = String(recipientMobile).replace(/\D/g, "");
     const recipientQuery = recipientUserId
       ? { userId: recipientUserId }
       : sanitizedMobile
@@ -2684,8 +2480,6 @@ export const transferRechargeBalance = async (req, res) => {
       : null;
 
     if (!recipientQuery) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(400).json({
         success: false,
         message: "Recipient mobile or userId is required.",
@@ -2694,8 +2488,6 @@ export const transferRechargeBalance = async (req, res) => {
 
     const recipient = await User.findOne(recipientQuery);
     if (!recipient) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(404).json({
         success: false,
         message: "Recipient not found.",
@@ -2703,27 +2495,13 @@ export const transferRechargeBalance = async (req, res) => {
     }
 
     if (recipient.userId === senderId) {
-      await session.abortTransaction();
-      session.endSession();
       return res.status(400).json({
         success: false,
         message: "You cannot transfer to yourself.",
       });
     }
 
-    const senderWallet = await RechargeWallet.getOrCreateWallet(senderId);
-    const recipientWallet = await RechargeWallet.getOrCreateWallet(recipient.userId);
-
-    if ((senderWallet.balance || 0) < normalizedAmount) {
-      await session.abortTransaction();
-      session.endSession();
-      return res.status(400).json({
-        success: false,
-        message: "Insufficient Super Wallet balance.",
-      });
-    }
-
-    const reference = `SWTRF-${Date.now()}`;
+    const reference = `SWTRF-${new mongoose.Types.ObjectId().toHexString()}`;
     const safeNote = (note || "").toString().trim();
     const senderName =
       [sender.firstName, sender.lastName].filter(Boolean).join(" ").trim() ||
@@ -2734,47 +2512,72 @@ export const transferRechargeBalance = async (req, res) => {
       recipient.mobile ||
       recipient.userId;
 
-    senderWallet.balance = Math.max(
-      0,
-      Number(senderWallet.balance || 0) - normalizedAmount
-    );
-    senderWallet.totalTransferredOut =
-      Number(senderWallet.totalTransferredOut || 0) + normalizedAmount;
-    senderWallet.transactions.push({
-      type: "transfer_out",
-      amount: normalizedAmount,
-      description: `Transfer to ${recipientName}`,
-      status: "completed",
-      reference,
-      counterpartyUserId: recipient.userId,
-      counterpartyMobile: recipient.mobile,
-      counterpartyName: recipientName,
-      note: safeNote,
-    });
+    // Create both wallets before the transaction; creating one inside it can race.
+    await Promise.all([
+      ensureRechargeWallet(senderId),
+      ensureRechargeWallet(recipient.userId),
+    ]);
 
-    recipientWallet.balance =
-      Number(recipientWallet.balance || 0) + normalizedAmount;
-    recipientWallet.totalTransferredIn =
-      Number(recipientWallet.totalTransferredIn || 0) + normalizedAmount;
-    recipientWallet.totalAdded =
-      Number(recipientWallet.totalAdded || 0) + normalizedAmount;
-    recipientWallet.transactions.push({
-      type: "transfer_in",
-      amount: normalizedAmount,
-      description: `Transfer from ${senderName}`,
-      status: "completed",
-      reference,
-      counterpartyUserId: senderId,
-      counterpartyMobile: sender.mobile,
-      counterpartyName: senderName,
-      note: safeNote,
-    });
+    const INSUFFICIENT = "INSUFFICIENT_BALANCE";
+    let senderWallet = null;
+    const session = await mongoose.startSession();
+    try {
+      // withTransaction retries automatically when MongoDB reports a
+      // WriteConflict, so two transfers at once no longer fail with a 500.
+      await session.withTransaction(async () => {
+        senderWallet = await debitRechargeWallet({
+          userId: senderId,
+          amount: normalizedAmount,
+          totals: { totalTransferredOut: 1 },
+          session,
+          txn: {
+            type: "transfer_out",
+            description: `Transfer to ${recipientName}`,
+            reference,
+            counterpartyUserId: recipient.userId,
+            counterpartyMobile: recipient.mobile,
+            counterpartyName: recipientName,
+            note: safeNote,
+          },
+        });
 
-    await senderWallet.save({ session });
-    await recipientWallet.save({ session });
+        if (!senderWallet) {
+          // Throwing aborts the transaction; nothing is changed.
+          throw new Error(INSUFFICIENT);
+        }
 
-    await session.commitTransaction();
-    session.endSession();
+        const credit = await creditRechargeWallet({
+          userId: recipient.userId,
+          amount: normalizedAmount,
+          totals: { totalTransferredIn: 1, totalAdded: 1 },
+          session,
+          txn: {
+            type: "transfer_in",
+            description: `Transfer from ${senderName}`,
+            reference,
+            counterpartyUserId: senderId,
+            counterpartyMobile: sender.mobile,
+            counterpartyName: senderName,
+            note: safeNote,
+          },
+        });
+
+        if (!credit.applied) {
+          // Never keep the sender's debit without the recipient's credit.
+          throw new Error(`Transfer ${reference} credit was not applied`);
+        }
+      });
+    } catch (txnError) {
+      if (txnError?.message === INSUFFICIENT) {
+        return res.status(400).json({
+          success: false,
+          message: "Insufficient Super Wallet balance.",
+        });
+      }
+      throw txnError;
+    } finally {
+      await session.endSession();
+    }
 
     return res.status(200).json({
       success: true,
@@ -2790,13 +2593,66 @@ export const transferRechargeBalance = async (req, res) => {
       },
     });
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
     console.error("Error transferring recharge balance:", error);
     return res.status(500).json({
       success: false,
       message: "Failed to transfer balance. Please try again.",
-      error: error.message,
+      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+    });
+  }
+};
+
+// ==================== Scheduled Job ====================
+
+// Constant-time check of "Authorization: Bearer <CRON_SECRET>". Both sides
+// are hashed first so the buffers always have equal length.
+const isCronRequestAuthorized = (authorizationHeader, secret) => {
+  if (typeof authorizationHeader !== "string" || !authorizationHeader) {
+    return false;
+  }
+  const digest = (value) => crypto.createHash("sha256").update(value).digest();
+  return crypto.timingSafeEqual(
+    digest(authorizationHeader),
+    digest(`Bearer ${secret}`)
+  );
+};
+
+/**
+ * Cron: one reconcile run (finish interrupted settlements, check open
+ * recharges with the provider). Called by Vercel Cron, which sends
+ * "Authorization: Bearer <CRON_SECRET>" when CRON_SECRET is set, or by any
+ * scheduler that sends the same header. Responds with counts only.
+ */
+export const runRechargeReconcile = async (req, res) => {
+  const secret = process.env.CRON_SECRET || "";
+  if (!secret) {
+    return res.status(503).json({
+      success: false,
+      message: "Reconcile job is not configured",
+    });
+  }
+  if (!isCronRequestAuthorized(req.headers.authorization, secret)) {
+    return res.status(401).json({ success: false, message: "Unauthorized" });
+  }
+
+  try {
+    const summary = await reconcileRecharges(getReconcileJobOptions());
+    return res.status(200).json({
+      success: true,
+      data: {
+        ran: Boolean(summary?.ran),
+        reason: summary?.reason,
+        settled: summary?.settled ?? 0,
+        checked: summary?.checked ?? 0,
+        outcomes: summary?.outcomes ?? {},
+        durationMs: summary?.durationMs ?? 0,
+      },
+    });
+  } catch (error) {
+    console.error("[Recharge][Reconcile] Cron run failed:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Reconcile job failed",
     });
   }
 };
@@ -2831,28 +2687,11 @@ export const getAllRecharges = async (req, res) => {
       if (endDate) query.createdAt.$lte = new Date(endDate);
     }
 
+    // Read only: open recharges are resolved by the reconcile job.
     const recharges = await Recharge.find(query)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(parseInt(limit));
-
-    const adminRefreshTargets = recharges
-      .filter((recharge) => isRechargePending(recharge))
-      .filter((recharge) => getRechargeAgeMs(recharge) > 7000)
-      .slice(0, 5);
-
-    if (adminRefreshTargets.length > 0) {
-      await Promise.allSettled(
-        adminRefreshTargets.map((recharge) =>
-          maybeRefreshRechargeStatus(recharge, {
-            minAgeMs: 7000,
-            attempts: 1,
-            delay: 2000,
-            waitBeforeFirstAttempt: false,
-          })
-        )
-      );
-    }
 
     // Get user details separately since userId is a string, not ObjectId
     const userIds = [...new Set(recharges.map((r) => r.userId))];

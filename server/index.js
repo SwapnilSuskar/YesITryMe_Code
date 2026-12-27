@@ -6,6 +6,7 @@ import morgan from "morgan";
 import authRoutes from "./routes/auth.js";
 import contactRoutes from "./routes/contact.js";
 import packageRoutes from "./routes/packages.js";
+import franchiseRoutes from "./routes/franchises.js";
 import adminRoutes from "./routes/admin.js";
 import fundsRoutes from "./routes/funds.js";
 import kycRoutes from "./routes/kyc.js";
@@ -27,12 +28,17 @@ import videoTasksRoutes from "./routes/videoTasks.js";
 import servicesRoutes from "./routes/services.js";
 import productOrderRoutes from "./routes/productOrders.js";
 import storyCardRoutes from "./routes/storyCard.js";
+import razorpayRoutes from "./routes/razorpay.js";
 import { earningEmailMiddleware } from "./services/earningEmailService.js";
 
 const app = express();
 
 // Memory optimization settings
 app.set("trust proxy", 1);
+// Razorpay webhook signatures are checked over the exact raw bytes, so keep this
+// path's body as a Buffer (later parsers skip an already-read body). Parsing only:
+// the webhook handler itself is mounted with the other routes below.
+app.use("/api/razorpay/webhook", express.raw({ type: "*/*", limit: "1mb" }));
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
@@ -221,6 +227,10 @@ app.get("/health", (req, res) => {
 app.use("/api/auth", authRoutes);
 app.use("/api/contact", contactRoutes);
 app.use("/api/packages", packageRoutes);
+// Hidden until launch; the client needs REACT_APP_FRANCHISES_ENABLED=true as well.
+if (process.env.FRANCHISES_ENABLED === "true") {
+  app.use("/api/franchises", franchiseRoutes);
+}
 app.use("/api/admin", adminRoutes);
 app.use("/api/funds", fundsRoutes);
 app.use("/api/kyc", kycRoutes);
@@ -242,6 +252,7 @@ app.use("/api/video-tasks", videoTasksRoutes);
 app.use("/api/services", servicesRoutes);
 app.use("/api/product-orders", productOrderRoutes);
 app.use("/api/story-card", storyCardRoutes);
+app.use("/api/razorpay", razorpayRoutes);
 
 // Error handling middleware
 app.use((err, req, res, next) => {

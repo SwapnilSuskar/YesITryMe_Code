@@ -1101,4 +1101,6 @@ export {
   getSuperPackageCommissionTransactions,
   getAllSuperPackagePaymentVerifications,
   updateSuperPackagePaymentVerificationStatus,
+  distributeSuperPackageCommissions,
+  updateUserMLMLevel,
 };

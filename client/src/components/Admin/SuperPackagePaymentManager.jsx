@@ -18,6 +18,7 @@ import {
 import { useEffect, useState } from 'react';
 import { toast } from 'react-hot-toast';
 import { api, API_ENDPOINTS } from '../../config/api';
+import { RazorpayDashboardLink, RazorpayPaidBadge, isRazorpayVerification } from '../Payments/RazorpayPaidBadge';
 
 const SuperPackagePaymentManager = () => {
   const [verifications, setVerifications] = useState([]);
@@ -246,6 +247,9 @@ const SuperPackagePaymentManager = () => {
                           <Package className="w-4 h-4 text-gray-400 mr-2" />
                           <span className="text-sm text-gray-900">{verification.superPackageName}</span>
                         </div>
+                        {isRazorpayVerification(verification) && (
+                          <RazorpayPaidBadge className="mt-1" />
+                        )}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap">
                         <div className="flex items-center">
@@ -370,6 +374,18 @@ const SuperPackagePaymentManager = () => {
                 {/* Payment Proof */}
                 <div className="mb-6">
                   <h3 className="font-semibold text-gray-800 mb-3">Payment Proof</h3>
+                  {isRazorpayVerification(selectedVerification) ? (
+                    <div className="bg-gray-50 rounded-xl p-4 space-y-3">
+                      <RazorpayPaidBadge />
+                      <p className="text-sm text-gray-600">
+                        Captured and verified automatically by Razorpay. No screenshot was uploaded.
+                      </p>
+                      <RazorpayDashboardLink
+                        href={selectedVerification.paymentProofUrl}
+                        paymentId={selectedVerification.transactionId}
+                      />
+                    </div>
+                  ) : (
                   <div className="bg-gray-50 rounded-xl p-4">
                     <img
                       src={selectedVerification.paymentProofUrl}
@@ -388,6 +404,7 @@ const SuperPackagePaymentManager = () => {
                       </a>
                     </div>
                   </div>
+                  )}
                 </div>
 
                 {/* Additional Notes */}

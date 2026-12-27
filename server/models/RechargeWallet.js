@@ -72,8 +72,7 @@ const rechargeWalletSchema = new mongoose.Schema({
     type: String,
     required: true,
     unique: true,
-    ref: 'User',
-    index: true
+    ref: 'User'
   },
   balance: {
     type: Number,
@@ -122,8 +121,7 @@ const rechargeWalletSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Indexes for faster queries
-rechargeWalletSchema.index({ userId: 1 });
+// Indexes for faster queries (userId already has a unique index above)
 rechargeWalletSchema.index({ 'transactions.createdAt': -1 });
 rechargeWalletSchema.index({ 'transactions.type': 1 });
 rechargeWalletSchema.index({ 'transactions.status': 1 });
@@ -134,14 +132,26 @@ rechargeWalletSchema.index({ isActive: 1 });
 rechargeWalletSchema.index({ createdAt: -1 });
 rechargeWalletSchema.index({ updatedAt: -1 });
 
-// Static method to get or create recharge wallet
+// Get the user's wallet, creating it if needed.
+// One upsert instead of find-then-insert, so two first-time calls at once
+// don't fail with a duplicate key error.
+// Don't change balance on the returned doc and save() it; use
+// services/rechargeWalletService.js instead.
 rechargeWalletSchema.statics.getOrCreateWallet = async function(userId) {
-  let wallet = await this.findOne({ userId });
-  if (!wallet) {
-    wallet = new this({ userId });
-    await wallet.save();
+  try {
+    return await this.findOneAndUpdate(
+      { userId },
+      { $setOnInsert: { userId } },
+      // timestamps: false so reading an existing wallet doesn't write updatedAt
+      { upsert: true, new: true, setDefaultsOnInsert: true, timestamps: false }
+    );
+  } catch (error) {
+    // Lost the race to create it: the wallet exists now.
+    if (error?.code === 11000) {
+      return this.findOne({ userId });
+    }
+    throw error;
   }
-  return wallet;
 };
 
 const RechargeWallet = mongoose.model("RechargeWallet", rechargeWalletSchema);

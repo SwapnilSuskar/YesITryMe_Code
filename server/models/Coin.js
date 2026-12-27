@@ -78,86 +78,96 @@ const coinWalletSchema = new mongoose.Schema(
     },
     transactions: [coinTransactionSchema],
   },
-  { timestamps: true }
+  { timestamps: true, optimisticConcurrency: true }
 );
 
+// Match the live balance and append its ledger entry in the same write.
+// Refresh the caller's document because existing controllers read wallet.balance.
+async function applyEntry(wallet, entry, increments, conditions = {}, fields = {}) {
+  const updated = await wallet.constructor.findOneAndUpdate(
+    { _id: wallet._id, ...conditions },
+    {
+      $inc: { ...increments, __v: 1 },
+      $push: { transactions: entry },
+      ...(Object.keys(fields).length ? { $set: fields } : {}),
+    },
+    { new: true, runValidators: true, lean: true }
+  );
+  if (!updated) return false;
+  wallet.init(updated);
+  return true;
+}
+
+function positiveCoins(amount) {
+  const value = Number(amount);
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error("Amount must be positive");
+  return value;
+}
+
 coinWalletSchema.methods.addCoins = async function (type, amount, metadata = {}, reference) {
-  const numericAmount = parseInt(amount, 10) || 0;
-  this.balance += numericAmount;
-  this.totalEarned += numericAmount;
-  
-  // Track active income for social earnings (view, like, comment, subscribe)
-  // Add to active income when user earns 10+ rupees (1000+ coins)
-  if (['view', 'like', 'comment', 'subscribe'].includes(type) && numericAmount >= 1000) {
-    this.activeIncome += numericAmount;
+  const value = positiveCoins(amount);
+  const inc = { balance: value, totalEarned: value };
+  if (["view", "like", "comment", "subscribe"].includes(type) && value >= 1000) {
+    inc.activeIncome = value;
   }
-  
-  this.transactions.push({ type, amount: numericAmount, metadata, reference, status: "completed" });
-  await this.save();
+  const activation = type === "activation_bonus";
+  const conditions = activation ? { activationBonusGranted: { $ne: true } } : {};
+  if (reference) conditions["transactions.reference"] = { $ne: reference };
+  const applied = await applyEntry(this, { type, amount: value, metadata, reference }, inc,
+    conditions, activation ? { activationBonusGranted: true } : {});
+  if (!applied) throw new Error(activation ? "Activation bonus already granted" : "Coin credit already applied");
   return this;
 };
 
 coinWalletSchema.methods.deductCoins = async function (type, amount, metadata = {}, reference) {
-  const numericAmount = parseInt(amount, 10) || 0;
-  if (numericAmount <= 0) throw new Error("Amount must be positive");
-  if (reference) {
-    const dup = this.transactions?.some(
-      (t) =>
-        t.reference === reference &&
-        t.type === type &&
-        typeof t.amount === "number" &&
-        t.amount < 0
-    );
-    if (dup) {
+  const value = positiveCoins(amount);
+  const conditions = { balance: { $gte: value } };
+  const debit = { type, reference, amount: { $lt: 0 } };
+  if (reference) conditions.transactions = { $not: { $elemMatch: debit } };
+  const applied = await applyEntry(this, { type, amount: -value, metadata, reference },
+    { balance: -value, totalWithdrawn: value }, conditions);
+  if (!applied) {
+    // A retry after the last coin was spent must still report a duplicate.
+    if (reference && await this.constructor.exists({ _id: this._id, transactions: { $elemMatch: debit } })) {
       throw new Error("These coins were already applied for this order");
     }
+    throw new Error("Insufficient coins");
   }
-  if (this.balance < numericAmount) throw new Error("Insufficient coins");
-  this.balance -= numericAmount;
-  this.totalWithdrawn += numericAmount;
-  this.transactions.push({ type, amount: -numericAmount, metadata, reference, status: "completed" });
-  await this.save();
   return this;
 };
 
-/** Reverse a prior deductCoins (e.g. order rejected); does not increase totalEarned */
 coinWalletSchema.methods.restoreCoins = async function (type, amount, metadata = {}, reference) {
-  const numericAmount = parseInt(amount, 10) || 0;
-  if (numericAmount <= 0) throw new Error("Amount must be positive");
-  if (reference) {
-    const dup = this.transactions?.some(
-      (t) => t.reference === reference && t.type === type && t.amount > 0
-    );
-    if (dup) {
+  const value = positiveCoins(amount);
+  const conditions = { totalWithdrawn: { $gte: value } };
+  if (reference) conditions["transactions.reference"] = { $ne: reference };
+  const applied = await applyEntry(this, { type, amount: value, metadata, reference },
+    { balance: value, totalWithdrawn: -value }, conditions);
+  if (!applied) {
+    if (reference && await this.constructor.exists({ _id: this._id, "transactions.reference": reference })) {
       throw new Error("Refund already processed for this reference");
     }
+    throw new Error("Refund exceeds withdrawn coins");
   }
-  this.balance += numericAmount;
-  this.totalWithdrawn = Math.max(0, (this.totalWithdrawn || 0) - numericAmount);
-  this.transactions.push({ type, amount: numericAmount, metadata, reference, status: "completed" });
-  await this.save();
   return this;
 };
 
 coinWalletSchema.methods.addTransaction = async function (type, amount, metadata = {}, reference, status = "completed") {
-  const numericAmount = parseInt(amount, 10) || 0;
-  this.transactions.push({ type, amount: numericAmount, metadata, reference, status });
-  await this.save();
+  const applied = await applyEntry(this, { type, amount, metadata, reference, status }, {},
+    reference ? { "transactions.reference": { $ne: reference } } : {});
+  if (!applied) throw new Error("Transaction already recorded");
   return this;
 };
 
 coinWalletSchema.statics.getOrCreateWallet = async function (userId) {
-  let wallet = await this.findOne({ userId });
-  if (!wallet) {
-    wallet = new this({ userId });
-    await wallet.save();
+  if (!userId) throw new Error("Wallet requires a user ID");
+  const wallet = await this.findOne({ userId });
+  if (wallet) return wallet;
+  try {
+    return await this.create({ userId });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    return this.findOne({ userId }).orFail();
   }
-  return wallet;
 };
 
-const CoinWallet = mongoose.model("CoinWallet", coinWalletSchema);
-
-export default CoinWallet;
-
-
-
+export default mongoose.model("CoinWallet", coinWalletSchema);

@@ -13,6 +13,7 @@ import {
     Loader2,
     BarChart3, TrendingUp
 } from "lucide-react";
+import { RazorpayDashboardLink, RazorpayPaidBadge, isRazorpayVerification } from "../Payments/RazorpayPaidBadge";
 
 const PaymentManager = () => {
     const [verifications, setVerifications] = useState([]);
@@ -325,7 +326,11 @@ const PaymentManager = () => {
                                                     <td className="py-4 px-6">
                                                         <div>
                                                             <p className="font-semibold text-gray-800">{verification.packageName}</p>
-                                                            <p className="text-sm text-gray-600">{verification.paymentMethod}</p>
+                                                            {isRazorpayVerification(verification) ? (
+                                                                <RazorpayPaidBadge className="mt-1" />
+                                                            ) : (
+                                                                <p className="text-sm text-gray-600">{verification.paymentMethod}</p>
+                                                            )}
                                                         </div>
                                                     </td>
                                                     <td className="py-4 px-6">
@@ -478,6 +483,18 @@ const PaymentManager = () => {
                                 <div className="space-y-6">
                                     <div className="bg-gray-50 rounded-xl p-4">
                                         <h3 className="font-semibold text-gray-800 mb-3">Payment Proof</h3>
+                                        {isRazorpayVerification(selectedVerification) ? (
+                                            <div className="space-y-3">
+                                                <RazorpayPaidBadge />
+                                                <p className="text-sm text-gray-600">
+                                                    Captured and verified automatically by Razorpay. No screenshot was uploaded.
+                                                </p>
+                                                <RazorpayDashboardLink
+                                                    href={selectedVerification.paymentProofUrl}
+                                                    paymentId={selectedVerification.transactionId}
+                                                />
+                                            </div>
+                                        ) : (
                                         <div className="space-y-4">
                                             <img
                                                 src={selectedVerification.paymentProofUrl}
@@ -494,6 +511,7 @@ const PaymentManager = () => {
                                                 Download Full Size
                                             </a>
                                         </div>
+                                        )}
                                     </div>
 
                                     {/* Admin Actions */}

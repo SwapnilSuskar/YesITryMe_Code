@@ -4,7 +4,7 @@
   "description": "ITryMe Backend API Server",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test tests/coinWallet.test.js tests/franchises.test.js",
     "start": "node --max-old-space-size=4096 index.js",
     "dev": "nodemon --max-old-space-size=4096 index.js"
   },

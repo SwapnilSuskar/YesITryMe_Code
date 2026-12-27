@@ -274,8 +274,6 @@ export const signup = async (req, res) => {
               { bonusType: "account_activation", source: "registration" },
               `ACTIVATION_BONUS_${userId}`
             );
-            wallet.activationBonusGranted = true;
-            await wallet.save();
           }
         } catch (bonusErr) {
           console.error(

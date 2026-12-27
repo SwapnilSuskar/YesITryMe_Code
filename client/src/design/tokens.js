@@ -294,6 +294,25 @@ export const resolvePrimaryImage = (images) => {
   return images.find((img) => img?.isPrimary) || images[0];
 };
 
+/* ---------------------------------- tones --------------------------------- */
+/* Icon-chip tints for dashboard tiles and section headers. The tint marks which
+   tile is which; the number next to it stays in slate ink. Full literal class
+   strings so Tailwind's JIT keeps every one of them. */
+export const toneChip = {
+  orange: 'bg-orange-50 text-brand-deep ring-1 ring-inset ring-orange-100',
+  emerald: 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-100',
+  blue: 'bg-blue-50 text-blue-700 ring-1 ring-inset ring-blue-100',
+  violet: 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-100',
+  amber: 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-100',
+  rose: 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-100',
+  indigo: 'bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-100',
+  sky: 'bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-100',
+  slate: 'bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-200',
+};
+
+/** Tone name -> chip classes; unknown names fall back to slate. */
+export const toneOf = (tone) => toneChip[tone] || toneChip.slate;
+
 /* --------------------------------- helpers -------------------------------- */
 /** Join conditional class strings: cx('a', false && 'b', 'c') -> 'a c'. */
 export const cx = (...parts) => parts.filter(Boolean).join(' ');

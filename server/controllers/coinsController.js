@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import CoinWallet from "../models/Coin.js";
 import User from "../models/User.js";
 import WithdrawalRequest from "../models/WithdrawalRequest.js";
@@ -42,8 +43,6 @@ export const grantActivationBonus = async (req, res) => {
       { bonusType: "account_activation" },
       `ACTIVATION_BONUS_${userId}`
     );
-    wallet.activationBonusGranted = true;
-    await wallet.save();
     res.json({
       success: true,
       message: "Activation bonus of 1000 coins granted!",
@@ -332,14 +331,14 @@ export const adjustUserCoins = async (req, res) => {
         "admin_adjust",
         numericAmount,
         { reason, adjustedBy: req.user.userId, adjustmentType: "credit" },
-        `ADMIN_ADJUST_${Date.now()}`
+        `ADMIN_ADJUST_${randomUUID()}`
       );
     } else if (numericAmount < 0) {
       await wallet.deductCoins(
         "admin_adjust",
         Math.abs(numericAmount),
         { reason, adjustedBy: req.user.userId, adjustmentType: "debit" },
-        `ADMIN_ADJUST_${Date.now()}`
+        `ADMIN_ADJUST_${randomUUID()}`
       );
     }
     res.json({
@@ -457,6 +456,11 @@ export const processWithdrawal = async (req, res) => {
       });
     }
     
+    // Current requests have a separate request record. Older withdrawals
+    // were debited up front and still use the legacy refund path below.
+    const current = /^WITHDRAWAL_REQUEST_([a-f0-9]{24})$/i.exec(withdrawalId);
+    if (current) return decideWithdrawal(req, res, current[1], action, withdrawalId);
+
     // Find the wallet with this withdrawal
     const wallets = await CoinWallet.find({});
     let targetWallet = null;
@@ -464,7 +468,7 @@ export const processWithdrawal = async (req, res) => {
     
     for (const wallet of wallets) {
       const withdrawal = wallet.transactions.find(
-        (t) => t.reference === withdrawalId
+        (t) => t.type === "withdrawal" && t.reference === withdrawalId
       );
       if (withdrawal) {
         targetWallet = wallet;
@@ -606,134 +610,80 @@ export const getWithdrawalRequests = async (req, res) => {
   }
 };
 
-export const approveWithdrawalRequest = async (req, res) => {
+// The pending wallet entry is the single decision point for both admin routes.
+// If the request write fails, repeating the same decision only syncs the record.
+async function decideWithdrawal(req, res, requestId, action, withdrawalId) {
   try {
-    const { requestId } = req.params;
-    const { adminNotes } = req.body;
-    const { userId: adminId } = req.user;
-
-    const withdrawalRequest = await WithdrawalRequest.findById(requestId);
-    if (!withdrawalRequest) {
-      return res.status(404).json({
-        success: false,
-        message: "Withdrawal request not found",
-      });
+    const request = await WithdrawalRequest.findById(requestId);
+    if (!request) return res.status(404).json({ success: false, message: "Withdrawal request not found" });
+    if (request.status !== "pending") {
+      return res.status(400).json({ success: false, message: "Withdrawal request is not pending" });
     }
-
-    if (withdrawalRequest.status !== "pending") {
-      return res.status(400).json({
-        success: false,
-        message: "Withdrawal request is not pending",
-      });
+    const approve = action === "approve";
+    const status = approve ? "approved" : "rejected";
+    const coins = request.coins;
+    if (!Number.isSafeInteger(coins) || coins <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid withdrawal amount" });
     }
-
-    // Update withdrawal request status
-    withdrawalRequest.status = "approved";
-    withdrawalRequest.approvedBy = adminId;
-    withdrawalRequest.approvedAt = new Date();
-    withdrawalRequest.adminNotes = adminNotes || "";
-    await withdrawalRequest.save();
-
-    // Update user's wallet: deduct coins and mark original transaction approved (do not create a new transaction)
-    const wallet = await CoinWallet.getOrCreateWallet(withdrawalRequest.userId);
-    const originalTransaction = wallet.transactions.find(
-      (t) => t.reference === `WITHDRAWAL_REQUEST_${withdrawalRequest._id}`
-    );
-
-    if (!originalTransaction) {
-      return res.status(404).json({ success: false, message: "Original withdrawal transaction not found in wallet" });
-    }
-
-    const amountToDeduct = Math.abs(originalTransaction.amount);
-    if (wallet.balance < amountToDeduct) {
-      return res.status(400).json({ success: false, message: "Insufficient wallet balance to approve withdrawal" });
-    }
-
-    // Deduct from balance and move totals
-    wallet.balance -= amountToDeduct;
-    wallet.totalWithdrawn += amountToDeduct;
-
-    // Mark original transaction approved (persist as completed to satisfy enum)
-    originalTransaction.status = "completed";
-    originalTransaction.metadata = {
-      ...originalTransaction.metadata,
-      status: "approved",
-      approvedBy: adminId,
-      approvedAt: new Date(),
-      amountInRupees: withdrawalRequest.amount,
+    const reference = `WITHDRAWAL_REQUEST_${request._id}`;
+    const entry = { type: "withdrawal", reference, amount: -coins };
+    const decision = {
+      status, approvedBy: req.user.userId, approvedAt: new Date(),
+      adminNotes: req.body.adminNotes || "",
+      ...(!approve && { rejectionReason: req.body.rejectionReason || req.body.adminNotes || "No reason provided" }),
     };
-
-    await wallet.save();
-    res.json({
-      success: true,
-      message: `Withdrawal request approved successfully. ₹${withdrawalRequest.amount} (${withdrawalRequest.coins} coins) deducted from user's wallet.`,
-      data: withdrawalRequest,
-    });
-  } catch (error) {
-    console.error("Approve withdrawal request error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Failed to approve withdrawal request",
-      error: error.message,
-    });
-  }
-};
-
-export const rejectWithdrawalRequest = async (req, res) => {
-  try {
-    const { requestId } = req.params;
-    const { rejectionReason } = req.body;
-    const { userId: adminId } = req.user;
-
-    const withdrawalRequest = await WithdrawalRequest.findById(requestId);
-    if (!withdrawalRequest) {
-      return res.status(404).json({
-        success: false,
-        message: "Withdrawal request not found",
-      });
-    }
-
-    if (withdrawalRequest.status !== "pending") {
-      return res.status(400).json({
-        success: false,
-        message: "Withdrawal request is not pending",
-      });
-    }
-
-    // Update withdrawal request status
-    withdrawalRequest.status = "rejected";
-    withdrawalRequest.approvedBy = adminId;
-    withdrawalRequest.approvedAt = new Date();
-    withdrawalRequest.rejectionReason = rejectionReason || "No reason provided";
-    await withdrawalRequest.save();
-
-    // Remove the pending withdrawal transaction (refund the coins)
-    const wallet = await CoinWallet.getOrCreateWallet(withdrawalRequest.userId);
-    const originalTransaction = wallet.transactions.find(
-      (t) => t.reference === `WITHDRAWAL_REQUEST_${withdrawalRequest._id}`
+    const wallet = await CoinWallet.findOneAndUpdate(
+      {
+        userId: request.userId,
+        transactions: { $elemMatch: { ...entry, status: "pending" } },
+        ...(approve && { balance: { $gte: coins } }),
+      },
+      {
+        $inc: { __v: 1, ...(approve && { balance: -coins, totalWithdrawn: coins }) },
+        $set: {
+          "transactions.$.status": approve ? "completed" : "rejected",
+          "transactions.$.metadata.decision": decision,
+          "transactions.$.metadata.status": status,
+          "transactions.$.metadata.approvedBy": decision.approvedBy,
+          "transactions.$.metadata.approvedAt": decision.approvedAt,
+          "transactions.$.metadata.amountInRupees": request.amount,
+        },
+      },
+      { new: true, projection: { _id: 1 } }
     );
-
-    if (originalTransaction) {
-      // Remove the negative transaction (which effectively refunds the coins)
-      wallet.transactions = wallet.transactions.filter(
-        (t) => t.reference !== `WITHDRAWAL_REQUEST_${withdrawalRequest._id}`
-      );
-      await wallet.save();
+    let savedDecision = decision;
+    if (!wallet) {
+      const existing = await CoinWallet.findOne(
+        { userId: request.userId }, { transactions: { $elemMatch: entry } }
+      ).lean();
+      const txn = existing?.transactions?.[0];
+      if (!txn) return res.status(404).json({ success: false, message: "Original withdrawal transaction not found in wallet" });
+      savedDecision = txn.metadata?.decision;
+      if (savedDecision?.status !== status) {
+        return res.status(400).json({ success: false, message: txn.status === "pending"
+          ? "Insufficient wallet balance to approve withdrawal" : "Withdrawal request has already been processed" });
+      }
     }
-    res.json({
-      success: true,
-      message: `Withdrawal request rejected successfully. Coins have been refunded to user's wallet.`,
-      data: withdrawalRequest,
+    const data = await WithdrawalRequest.findOneAndUpdate(
+      { _id: request._id, status: "pending" }, { $set: savedDecision }, { new: true }
+    );
+    if (!data) return res.status(409).json({ success: false, message: "Withdrawal request is not pending" });
+    return res.json({
+      success: true, data, status, withdrawalId,
+      message: `Withdrawal request ${status} successfully.`,
+      ...(!approve && { refundedAmount: 0 }),
     });
   } catch (error) {
-    console.error("Reject withdrawal request error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Failed to reject withdrawal request",
-      error: error.message,
-    });
+    console.error("Withdrawal decision failed:", error);
+    return res.status(500).json({ success: false, message: "Failed to process withdrawal" });
   }
-};
+}
+
+export const approveWithdrawalRequest = (req, res) =>
+  decideWithdrawal(req, res, req.params.requestId, "approve");
+
+export const rejectWithdrawalRequest = (req, res) =>
+  decideWithdrawal(req, res, req.params.requestId, "reject");
 
 export const completeWithdrawalRequest = async (req, res) => {
   try {
@@ -765,22 +715,18 @@ export const completeWithdrawalRequest = async (req, res) => {
     // Money is out: email the user (once per request) with a shareable story image
     await queueCoinWithdrawalEmail(withdrawalRequest);
 
-    // Also mark wallet original transaction as completed
-    const wallet = await CoinWallet.getOrCreateWallet(withdrawalRequest.userId);
-    const originalTransaction = wallet.transactions.find(
-      (t) => t.reference === `WITHDRAWAL_REQUEST_${withdrawalRequest._id}`
+    await CoinWallet.updateOne(
+      { userId: withdrawalRequest.userId, "transactions.reference": `WITHDRAWAL_REQUEST_${withdrawalRequest._id}` },
+      {
+        $inc: { __v: 1 },
+        $set: {
+          "transactions.$.status": "completed",
+          "transactions.$.metadata.status": "completed",
+          "transactions.$.metadata.completedAt": withdrawalRequest.completedAt,
+          "transactions.$.metadata.paymentDetails": paymentDetails || {},
+        },
+      }
     );
-
-    if (originalTransaction) {
-      originalTransaction.status = "completed";
-      originalTransaction.metadata = {
-        ...originalTransaction.metadata,
-        status: "completed",
-        completedAt: new Date(),
-        paymentDetails: paymentDetails || {},
-      };
-      await wallet.save();
-    }
     res.json({
       success: true,
       message: `Withdrawal request marked as completed successfully.`,

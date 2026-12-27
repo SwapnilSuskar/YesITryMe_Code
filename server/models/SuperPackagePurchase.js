@@ -66,7 +66,7 @@ const superPackagePurchaseSchema = new mongoose.Schema({
   paymentMethod: {
     type: String,
     required: true,
-    enum: ['online', 'upi', 'bank_transfer', 'cash', 'UPI', 'Bank Transfer', 'Online', 'Cash', 'Paytm', 'PhonePe', 'Google Pay', 'Amazon Pay', 'Net Banking', 'Credit Card', 'Debit Card']
+    enum: ['online', 'upi', 'bank_transfer', 'cash', 'UPI', 'Bank Transfer', 'Online', 'Cash', 'Paytm', 'PhonePe', 'Google Pay', 'Amazon Pay', 'Net Banking', 'Credit Card', 'Debit Card', 'razorpay']
   },
   paymentStatus: {
     type: String,

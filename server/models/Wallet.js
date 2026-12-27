@@ -119,7 +119,7 @@ const walletSchema = new mongoose.Schema({
 });
 
 // Indexes for faster queries
-walletSchema.index({ userId: 1 });
+// userId already has a unique index (declared on the field above)
 walletSchema.index({ 'transactions.createdAt': -1 });
 walletSchema.index({ 'transactions.type': 1 });
 walletSchema.index({ 'transactions.status': 1 });

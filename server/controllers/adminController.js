@@ -1,7 +1,14 @@
+import Franchise from "../models/Franchise.js";
 import User from "../models/User.js";
 import Purchase from "../models/Purchase.js";
 import Wallet from "../models/Wallet.js";
 import RechargeWallet from "../models/RechargeWallet.js";
+import { randomBytes } from "crypto";
+import {
+  creditRechargeWallet,
+  debitRechargeWallet,
+  toWalletAmount,
+} from "../services/rechargeWalletService.js";
 import SuperPackagePurchase from "../models/SuperPackagePurchase.js";
 import MotivationQuote from "../models/MotivationQuote.js";
 import GalleryImage from "../models/GalleryImage.js";
@@ -1609,6 +1616,10 @@ export const deleteUser = async (req, res) => {
       });
     }
 
+    if (await Franchise.exists({ owner: user._id, status: { $ne: "released" } })) {
+      return res.status(409).json({ success: false, message: "Release this user's franchise PIN codes before deleting the account." });
+    }
+
     // Check if user has any dependencies (purchases, referrals, etc.)
     const hasPurchases = await Purchase.findOne({ purchaserId: user.userId });
     const hasReferrals = await User.findOne({ sponsorId: user.userId });
@@ -1934,8 +1945,9 @@ export const addMoneyToSmartWallet = async (req, res) => {
   try {
     const { userId, amount, description, adminNotes } = req.body;
     const adminId = req.user.userId;
+    const numericAmount = toWalletAmount(amount);
 
-    if (!userId || !amount || amount <= 0) {
+    if (typeof userId !== "string" || !userId || !numericAmount) {
       return res.status(400).json({
         success: false,
         message: "User ID and positive amount are required",
@@ -1951,27 +1963,26 @@ export const addMoneyToSmartWallet = async (req, res) => {
       });
     }
 
-    const numericAmount = parseFloat(amount);
-    
-    // Get or create Smart Wallet (RechargeWallet)
-    const smartWallet = await RechargeWallet.getOrCreateWallet(userId);
-
-    // Add to balance
-    smartWallet.balance = Math.round((smartWallet.balance + numericAmount) * 100) / 100;
-    smartWallet.totalAdded = Math.round((smartWallet.totalAdded + numericAmount) * 100) / 100;
-
-    // Add transaction
-    smartWallet.transactions.push({
-      type: "admin_adjustment",
+    // Random suffix: two adds in the same millisecond must not share a reference.
+    const reference = `ADMIN_SMART_ADD_${adminId}_${Date.now()}_${randomBytes(4).toString("hex")}`;
+    const { applied, wallet: smartWallet } = await creditRechargeWallet({
+      userId,
       amount: numericAmount,
-      description: description || `Admin added ₹${numericAmount} to Smart Wallet`,
-      adminNotes: adminNotes || `Admin adjustment by ${adminId}`,
-      status: "completed",
-      reference: `ADMIN_SMART_ADD_${adminId}_${Date.now()}`,
-      createdAt: new Date(),
+      totals: { totalAdded: 1 },
+      txn: {
+        type: "admin_adjustment",
+        description: description || `Admin added ₹${numericAmount} to Smart Wallet`,
+        adminNotes: adminNotes || `Admin adjustment by ${adminId}`,
+        reference,
+      },
     });
 
-    await smartWallet.save();
+    if (!applied) {
+      return res.status(409).json({
+        success: false,
+        message: "This Smart Wallet credit was already applied",
+      });
+    }
 
     res.json({
       success: true,
@@ -1981,7 +1992,7 @@ export const addMoneyToSmartWallet = async (req, res) => {
         walletType: "smartWallet",
         amount: numericAmount,
         newBalance: smartWallet.balance,
-        transactionId: `ADMIN_SMART_ADD_${adminId}_${Date.now()}`,
+        transactionId: reference,
       },
     });
   } catch (error) {
@@ -1999,8 +2010,9 @@ export const deductMoneyFromSmartWallet = async (req, res) => {
   try {
     const { userId, amount, description, adminNotes } = req.body;
     const adminId = req.user.userId;
+    const numericAmount = toWalletAmount(amount);
 
-    if (!userId || !amount || amount <= 0) {
+    if (typeof userId !== "string" || !userId || !numericAmount) {
       return res.status(400).json({
         success: false,
         message: "User ID and positive amount are required",
@@ -2016,36 +2028,33 @@ export const deductMoneyFromSmartWallet = async (req, res) => {
       });
     }
 
-    const numericAmount = parseFloat(amount);
-    
-    // Get Smart Wallet (RechargeWallet)
-    const smartWallet = await RechargeWallet.getOrCreateWallet(userId);
+    // Balance check and deduction in one update, so a recharge or top-up
+    // running at the same moment can't be overwritten.
+    const reference = `ADMIN_SMART_DEDUCT_${adminId}_${Date.now()}_${randomBytes(4).toString("hex")}`;
+    const smartWallet = await debitRechargeWallet({
+      userId,
+      amount: numericAmount,
+      totals: { totalSpent: 1 },
+      txn: {
+        type: "admin_adjustment",
+        amount: -numericAmount,
+        description: description || `Admin deducted ₹${numericAmount} from Smart Wallet`,
+        adminNotes: adminNotes || `Admin adjustment by ${adminId}`,
+        reference,
+      },
+    });
 
-    if (smartWallet.balance < numericAmount) {
+    if (!smartWallet) {
+      const current = await RechargeWallet.findOne({ userId })
+        .select("balance")
+        .lean();
       return res.status(400).json({
         success: false,
         message: "Insufficient Smart Wallet balance",
-        currentBalance: smartWallet.balance,
+        currentBalance: current?.balance || 0,
         requestedAmount: numericAmount,
       });
     }
-
-    // Deduct from balance
-    smartWallet.balance = Math.round((smartWallet.balance - numericAmount) * 100) / 100;
-    smartWallet.totalSpent = Math.round((smartWallet.totalSpent + numericAmount) * 100) / 100;
-
-    // Add transaction
-    smartWallet.transactions.push({
-      type: "admin_adjustment",
-      amount: -numericAmount,
-      description: description || `Admin deducted ₹${numericAmount} from Smart Wallet`,
-      adminNotes: adminNotes || `Admin adjustment by ${adminId}`,
-      status: "completed",
-      reference: `ADMIN_SMART_DEDUCT_${adminId}_${Date.now()}`,
-      createdAt: new Date(),
-    });
-
-    await smartWallet.save();
 
     res.json({
       success: true,
@@ -2055,7 +2064,7 @@ export const deductMoneyFromSmartWallet = async (req, res) => {
         walletType: "smartWallet",
         amount: numericAmount,
         newBalance: smartWallet.balance,
-        transactionId: `ADMIN_SMART_DEDUCT_${adminId}_${Date.now()}`,
+        transactionId: reference,
       },
     });
   } catch (error) {

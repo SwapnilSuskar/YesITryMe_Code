@@ -15,7 +15,9 @@ const walletTopUpSchema = new mongoose.Schema(
     paymentMethod: {
       type: String,
       required: true,
-      enum: ["UPI", "Bank Transfer", "Paytm", "PhonePe", "Google Pay"],
+      // "Razorpay" is set only by the online-payment flow
+      // (services/razorpay/handlers/walletTopUp.js); see the pre("validate") guard below.
+      enum: ["UPI", "Bank Transfer", "Paytm", "PhonePe", "Google Pay", "Razorpay"],
     },
     transactionId: {
       type: String,
@@ -91,6 +93,23 @@ const walletTopUpSchema = new mongoose.Schema(
 walletTopUpSchema.index({ userId: 1, status: 1 });
 walletTopUpSchema.index({ status: 1, submittedAt: -1 });
 walletTopUpSchema.index({ approvedBy: 1, approvedAt: -1 });
+
+// Razorpay top-ups are created by the server with findOneAndUpdate (upsert),
+// already approved by "razorpay". Document validation (new WalletTopUp().save(),
+// i.e. the manual submit form) must keep refusing "Razorpay" exactly like before
+// the enum value was added, so a user can't submit a manual request that looks
+// like an online payment. Same error as the enum validator gives.
+walletTopUpSchema.pre("validate", function (next) {
+  if (this.paymentMethod === "Razorpay" && this.approvedBy !== "razorpay") {
+    this.invalidate(
+      "paymentMethod",
+      "`{VALUE}` is not a valid enum value for path `{PATH}`.",
+      this.paymentMethod,
+      "enum"
+    );
+  }
+  next();
+});
 
 const WalletTopUp = mongoose.model("WalletTopUp", walletTopUpSchema);
 

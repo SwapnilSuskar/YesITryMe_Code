@@ -3,12 +3,15 @@ import { isAxiosError } from 'axios';
 import { API_PATHS } from '@/config/api';
 import { apiClient } from '@/services/apiClient';
 
-export type DownlinePeriod = '7days' | '30days' | 'alltime';
+export type DownlinePeriod = '1day' | '7days' | '15days' | 'month' | 'alltime';
 
 export interface CommissionTransaction {
   _id?: string;
   amount: number;
   type?: string;
+  status?: string;
+  level?: number;
+  incomeType?: string;
   packageName?: string;
   description?: string;
   createdAt?: string;
@@ -86,7 +89,10 @@ export interface DailyStatPoint {
 export interface DownlineStatsResponse {
   data: DailyStatPoint[];
   totalUniqueBuyers: number;
+  directBuyers: number;
+  indirectBuyers: number;
   uniqueSuccessfulDownline: number;
+  uniqueIndirectSuccessfulDownline: number;
 }
 
 export interface TopPerformer {
@@ -319,7 +325,10 @@ export async function getDownlineStats(
     success?: boolean;
     data?: unknown;
     totalUniqueBuyers?: unknown;
+    directBuyers?: unknown;
+    indirectBuyers?: unknown;
     uniqueSuccessfulDownline?: unknown;
+    uniqueIndirectSuccessfulDownline?: unknown;
   }>(API_PATHS.auth.downlineStats7Days, {
     params: { period },
   });
@@ -327,8 +336,57 @@ export async function getDownlineStats(
   return {
     data: normalizeStatPoints(data?.data),
     totalUniqueBuyers: toNumber(data?.totalUniqueBuyers),
+    directBuyers: toNumber(data?.directBuyers),
+    indirectBuyers: toNumber(data?.indirectBuyers),
     uniqueSuccessfulDownline: toNumber(data?.uniqueSuccessfulDownline),
+    uniqueIndirectSuccessfulDownline: toNumber(
+      data?.uniqueIndirectSuccessfulDownline,
+    ),
   };
+}
+
+export async function getSuperPackageDownlineStats(
+  period: DownlinePeriod = '7days',
+): Promise<DownlineStatsResponse> {
+  const { data } = await apiClient.get<{
+    success?: boolean;
+    data?: unknown;
+    totalUniqueBuyers?: unknown;
+    directBuyers?: unknown;
+    indirectBuyers?: unknown;
+  }>(API_PATHS.superPackages.downlineStats7Days, {
+    params: { period },
+  });
+
+  return {
+    data: normalizeStatPoints(data?.data),
+    totalUniqueBuyers: toNumber(data?.totalUniqueBuyers),
+    directBuyers: toNumber(data?.directBuyers),
+    indirectBuyers: toNumber(data?.indirectBuyers),
+    uniqueSuccessfulDownline: 0,
+    uniqueIndirectSuccessfulDownline: 0,
+  };
+}
+
+export async function getPackageCommissionTransactions(
+  period: DownlinePeriod = 'month',
+  limit = 1000,
+): Promise<CommissionTransaction[]> {
+  const { data } = await apiClient.get<{
+    success?: boolean;
+    data?: { transactions?: unknown };
+  }>(API_PATHS.packages.commissionTransactions, {
+    params: { limit, period },
+  });
+
+  const raw = data?.data?.transactions;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+
+  return raw.filter((item): item is CommissionTransaction =>
+    Boolean(item && typeof item === 'object'),
+  );
 }
 
 export async function getTopPerformers(): Promise<TopPerformer[]> {

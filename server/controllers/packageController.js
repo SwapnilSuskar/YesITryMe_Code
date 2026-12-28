@@ -25,6 +25,16 @@ export const getPackages = async (req, res) => {
 // Purchase a package and distribute commissions
 export const purchasePackage = async (req, res) => {
   try {
+    // Prevent direct unverified package activation by non-admin callers.
+    // All user purchases must go through verified Razorpay or admin-approved payment verification.
+    if (req.user?.role !== "admin") {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Direct package activation is disabled. Please complete payment through checkout or payment verification.",
+      });
+    }
+
     const { packageId, packageName, paymentMethod } = req.body;
     const userId = req.user.userId; // From auth middleware
 

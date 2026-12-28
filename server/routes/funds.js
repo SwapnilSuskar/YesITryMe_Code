@@ -22,9 +22,9 @@ router.get('/user/:userId', getUserFunds);
 router.post('/withdraw', requestFundWithdrawal);
 
 // Admin routes
-router.post('/admin/add', addFundsToUser);
-router.post('/admin/deduct', deductFundsFromUser);
-router.get('/admin/users', getAllUsersWithFunds);
-router.get('/admin/summary', getFundsSummary);
+router.post('/admin/add', admin, addFundsToUser);
+router.post('/admin/deduct', admin, deductFundsFromUser);
+router.get('/admin/users', admin, getAllUsersWithFunds);
+router.get('/admin/summary', admin, getFundsSummary);
 
 export default router; 

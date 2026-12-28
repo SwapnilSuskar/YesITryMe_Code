@@ -12,7 +12,6 @@ import { router, type Href } from 'expo-router';
 import {
   ArrowRight,
   Award,
-  BarChart3,
   ChevronRight,
   Gift,
   Headphones,
@@ -32,16 +31,22 @@ import {
 } from 'lucide-react-native';
 
 import {
+  EarningLineChart,
+  GroupedBarChart,
+  PeriodChipRow,
+  getEarningsPeriodShortLabel,
+  getEarningsPeriodTitle,
+  type EarningChartSeriesPoint,
+} from '@/components/DashboardCharts';
+import {
   Badge,
   Button,
   Card,
   GradientHeroCard,
   Screen,
   SectionHeader,
-  SegmentedTabs,
   SkeletonBlock,
   SkeletonCard,
-  type SegmentedTabOption,
 } from '@/components/ui';
 import {
   getActiveGalleryImages,
@@ -50,11 +55,13 @@ import {
   getFeaturedProducts,
   getMlmLevel,
   getPackageCommissionSummary,
+  getPackageCommissionTransactions,
   getPayoutBalance,
   getPayoutHistory,
   getReferralStats7Days,
   getSpecialIncome,
   getSuperPackageCommissionSummary,
+  getSuperPackageDownlineStats,
   getTopPerformers,
   getUserFunds,
   type DailyStatPoint,
@@ -79,12 +86,6 @@ import {
 } from '@/theme/tokens';
 import { formatMoney } from '@/utils/format';
 import { tapLight } from '@/utils/haptics';
-
-const PERIOD_OPTIONS: readonly SegmentedTabOption<DownlinePeriod>[] = [
-  { value: '7days', label: '7 Days' },
-  { value: '30days', label: '30 Days' },
-  { value: 'alltime', label: 'All Time' },
-];
 
 function navigateTo(path: string): void {
   void tapLight();
@@ -152,18 +153,11 @@ function getCategoryName(product: PublicProduct): string | null {
   return product.category.name ?? null;
 }
 
-function formatShortDateLabel(rawDate: string): string {
-  if (!rawDate) {
-    return '';
-  }
-  const parsed = new Date(rawDate);
-  if (Number.isNaN(parsed.getTime())) {
-    return rawDate.slice(0, 5);
-  }
-  return parsed.toLocaleDateString('en-IN', {
-    day: 'numeric',
-    month: 'short',
-  });
+function toLocalDateKey(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 function InlineRetryNotice({
@@ -192,103 +186,6 @@ function InlineRetryNotice({
         <Text style={styles.inlineRetryButtonText}>Retry</Text>
       </Pressable>
     </Card>
-  );
-}
-
-function MiniBarChart({
-  data,
-  emptyLabel,
-}: {
-  data: DailyStatPoint[];
-  emptyLabel: string;
-}): React.ReactElement {
-  const totalCount = data.reduce((sum, item) => sum + (item.count || 0), 0);
-  const maxVal = Math.max(1, ...data.map((d) => Math.max(d.count || 0, (d.directCount || 0) + (d.indirectCount || 0))));
-
-  if (data.length === 0 || totalCount === 0) {
-    return (
-      <View style={styles.chartEmpty}>
-        <BarChart3 size={22} color={colors.slate[400]} strokeWidth={1.8} />
-        <Text style={styles.chartEmptyText}>{emptyLabel}</Text>
-      </View>
-    );
-  }
-
-  const displayData = data.length > 10 ? data.slice(-10) : data;
-  const CHART_HEIGHT = 96;
-
-  return (
-    <View style={styles.chartWrap}>
-      <View style={styles.chartBarsRow}>
-        {displayData.map((point, index) => {
-          const direct = Math.max(0, point.directCount || 0);
-          const indirect = Math.max(0, point.indirectCount || 0);
-          const pointTotal = Math.max(point.count || 0, direct + indirect);
-          const barHeight =
-            pointTotal > 0 ? Math.max(6, (pointTotal / maxVal) * CHART_HEIGHT) : 4;
-          const directHeight =
-            pointTotal > 0 && direct > 0
-              ? Math.max(3, (direct / pointTotal) * barHeight)
-              : 0;
-          const indirectHeight =
-            pointTotal > 0 && indirect > 0
-              ? Math.max(0, barHeight - directHeight)
-              : pointTotal > 0 && direct === 0
-                ? barHeight
-                : 0;
-
-          return (
-            <View
-              key={`${point.date}-${index}`}
-              style={styles.chartBarColumn}
-              accessible
-              accessibilityLabel={`${formatShortDateLabel(point.date)}: ${pointTotal} total, ${direct} direct, ${indirect} indirect`}
-            >
-              <Text style={styles.chartBarValue}>
-                {pointTotal > 0 ? pointTotal : ''}
-              </Text>
-              <View style={[styles.chartBarTrack, { height: CHART_HEIGHT }]}>
-                {pointTotal === 0 ? (
-                  <View style={styles.chartBarZero} />
-                ) : (
-                  <View style={[styles.chartBarStack, { height: barHeight }]}>
-                    {indirectHeight > 0 ? (
-                      <View
-                        style={[
-                          styles.chartBarIndirect,
-                          { height: indirectHeight },
-                        ]}
-                      />
-                    ) : null}
-                    {directHeight > 0 ? (
-                      <View
-                        style={[styles.chartBarDirect, { height: directHeight }]}
-                      />
-                    ) : null}
-                  </View>
-                )}
-              </View>
-              <Text numberOfLines={1} style={styles.chartBarLabel}>
-                {formatShortDateLabel(point.date).split(' ')[0]}
-              </Text>
-            </View>
-          );
-        })}
-      </View>
-
-      <View style={styles.chartLegend}>
-        <View style={styles.legendItem}>
-          <View style={[styles.legendDot, { backgroundColor: colors.brand.solid }]} />
-          <Text style={styles.legendText}>Direct</Text>
-        </View>
-        <View style={styles.legendItem}>
-          <View
-            style={[styles.legendDot, { backgroundColor: colors.brand.softBorder }]}
-          />
-          <Text style={styles.legendText}>Indirect</Text>
-        </View>
-      </View>
-    </View>
   );
 }
 
@@ -640,6 +537,9 @@ export default function HomeScreen(): React.ReactElement {
   const isOffline = useNetworkStore((state) => state.isOffline);
 
   const [downlinePeriod, setDownlinePeriod] = useState<DownlinePeriod>('7days');
+  const [superDownlinePeriod, setSuperDownlinePeriod] =
+    useState<DownlinePeriod>('7days');
+  const [earningsPeriod, setEarningsPeriod] = useState<DownlinePeriod>('month');
   const [refreshing, setRefreshing] = useState(false);
 
   const userId = user?.userId ?? '';
@@ -734,6 +634,23 @@ export default function HomeScreen(): React.ReactElement {
     staleTime: 60_000,
   });
 
+  const superDownlineStatsQuery = useQuery({
+    queryKey: [
+      ...queryKeys.dashboard.superDownlineStats7Days,
+      superDownlinePeriod,
+    ],
+    queryFn: () => getSuperPackageDownlineStats(superDownlinePeriod),
+    enabled: signedIn,
+    staleTime: 60_000,
+  });
+
+  const commissionTransactionsQuery = useQuery({
+    queryKey: queryKeys.dashboard.packageCommissionTransactions(earningsPeriod),
+    queryFn: () => getPackageCommissionTransactions(earningsPeriod, 1000),
+    enabled: signedIn,
+    staleTime: 60_000,
+  });
+
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -754,6 +671,8 @@ export default function HomeScreen(): React.ReactElement {
           mlmLevelQuery.refetch(),
           referralStatsQuery.refetch(),
           downlineStatsQuery.refetch(),
+          superDownlineStatsQuery.refetch(),
+          commissionTransactionsQuery.refetch(),
         ]);
       } else {
         await Promise.allSettled([
@@ -767,6 +686,7 @@ export default function HomeScreen(): React.ReactElement {
       setRefreshing(false);
     }
   }, [
+    commissionTransactionsQuery,
     downlineStatsQuery,
     fundsQuery,
     galleryQuery,
@@ -780,6 +700,7 @@ export default function HomeScreen(): React.ReactElement {
     referralStatsQuery,
     signedIn,
     specialIncomeQuery,
+    superDownlineStatsQuery,
     superSummaryQuery,
     topPerformersQuery,
   ]);
@@ -793,12 +714,251 @@ export default function HomeScreen(): React.ReactElement {
     return fundsTotal + specialTotal;
   }, [fundsQuery.data, specialIncomeQuery.data]);
 
-  const referral7DayTotal = useMemo(() => {
-    return (referralStatsQuery.data ?? []).reduce(
-      (sum, item) => sum + (item.count || 0),
-      0,
-    );
+  const referralTotals = useMemo(() => {
+    const stats = referralStatsQuery.data ?? [];
+    return {
+      direct: stats.reduce((sum, item) => sum + (item.directCount || 0), 0),
+      indirect: stats.reduce((sum, item) => sum + (item.indirectCount || 0), 0),
+      total: stats.reduce((sum, item) => sum + (item.count || 0), 0),
+    };
   }, [referralStatsQuery.data]);
+
+  const combinedDownlineData = useMemo<DailyStatPoint[]>(() => {
+    const regular = downlineStatsQuery.data?.data ?? [];
+    const superData = superDownlineStatsQuery.data?.data ?? [];
+
+    if (regular.length === 0 && superData.length === 0) {
+      return [];
+    }
+    if (regular.length === 0) {
+      return superData.map((item) => ({
+        date: item.date,
+        directCount: item.directCount || 0,
+        indirectCount: item.indirectCount || 0,
+        count: item.count || 0,
+      }));
+    }
+    if (superData.length === 0) {
+      return regular.map((item) => ({
+        date: item.date,
+        directCount: item.directCount || 0,
+        indirectCount: item.indirectCount || 0,
+        count: item.count || 0,
+      }));
+    }
+
+    const regularDates = new Set(
+      regular.map((item) => item.date).filter((d) => d.length > 0),
+    );
+    const hasDateOverlap = superData.some(
+      (item) => item.date.length > 0 && regularDates.has(item.date),
+    );
+
+    if (!hasDateOverlap) {
+      const maxLen = Math.max(regular.length, superData.length);
+      return Array.from({ length: maxLen }, (_, index) => {
+        const reg = regular[index];
+        const sup = superData[index];
+        const directCount = (reg?.directCount || 0) + (sup?.directCount || 0);
+        const indirectCount =
+          (reg?.indirectCount || 0) + (sup?.indirectCount || 0);
+        return {
+          date: reg?.date || sup?.date || '',
+          directCount,
+          indirectCount,
+          count:
+            (reg?.count || 0) + (sup?.count || 0) ||
+            directCount + indirectCount,
+        };
+      });
+    }
+
+    const superByDate = new Map<string, DailyStatPoint>();
+    for (const item of superData) {
+      if (!item.date) {
+        continue;
+      }
+      const existing = superByDate.get(item.date);
+      if (existing) {
+        existing.directCount += item.directCount || 0;
+        existing.indirectCount += item.indirectCount || 0;
+        existing.count += item.count || 0;
+      } else {
+        superByDate.set(item.date, {
+          date: item.date,
+          directCount: item.directCount || 0,
+          indirectCount: item.indirectCount || 0,
+          count: item.count || 0,
+        });
+      }
+    }
+
+    const merged: DailyStatPoint[] = [];
+    const consumedDates = new Set<string>();
+
+    for (const reg of regular) {
+      const sup = reg.date ? superByDate.get(reg.date) : undefined;
+      if (sup) {
+        consumedDates.add(reg.date);
+      }
+      const directCount = (reg.directCount || 0) + (sup?.directCount || 0);
+      const indirectCount =
+        (reg.indirectCount || 0) + (sup?.indirectCount || 0);
+      merged.push({
+        date: reg.date,
+        directCount,
+        indirectCount,
+        count:
+          (reg.count || 0) + (sup?.count || 0) || directCount + indirectCount,
+      });
+    }
+
+    for (const sup of superData) {
+      if (sup.date && consumedDates.has(sup.date)) {
+        continue;
+      }
+      const entry = sup.date ? (superByDate.get(sup.date) ?? sup) : sup;
+      if (sup.date) {
+        consumedDates.add(sup.date);
+      }
+      const directCount = entry.directCount || 0;
+      const indirectCount = entry.indirectCount || 0;
+      merged.push({
+        date: entry.date,
+        directCount,
+        indirectCount,
+        count: entry.count || directCount + indirectCount,
+      });
+    }
+
+    merged.sort((a, b) => {
+      if (!a.date && !b.date) return 0;
+      if (!a.date) return 1;
+      if (!b.date) return -1;
+      return a.date.localeCompare(b.date);
+    });
+
+    return merged;
+  }, [downlineStatsQuery.data?.data, superDownlineStatsQuery.data?.data]);
+
+  const combinedDownlineCounts = useMemo(() => {
+    const regular = downlineStatsQuery.data;
+    const superData = superDownlineStatsQuery.data;
+    const direct =
+      regular?.uniqueSuccessfulDownline ||
+      (regular?.directBuyers ?? 0) + (superData?.directBuyers ?? 0);
+    const indirect =
+      regular?.uniqueIndirectSuccessfulDownline ||
+      (regular?.indirectBuyers ?? 0) + (superData?.indirectBuyers ?? 0);
+    return {
+      direct,
+      indirect,
+      total: direct + indirect,
+    };
+  }, [downlineStatsQuery.data, superDownlineStatsQuery.data]);
+
+  const earningsBreakdown = useMemo(() => {
+    const now = new Date();
+    let days: number;
+    const startDate = new Date(now);
+
+    switch (earningsPeriod) {
+      case '1day':
+        days = 1;
+        break;
+      case '7days':
+        days = 7;
+        startDate.setDate(now.getDate() - 6);
+        break;
+      case '15days':
+        days = 15;
+        startDate.setDate(now.getDate() - 14);
+        break;
+      case 'month':
+        days = 30;
+        startDate.setDate(now.getDate() - 29);
+        break;
+      case 'alltime':
+        days = 365;
+        startDate.setDate(now.getDate() - 364);
+        break;
+      default:
+        days = 30;
+        startDate.setDate(now.getDate() - 29);
+    }
+    startDate.setHours(0, 0, 0, 0);
+
+    const transactions = commissionTransactionsQuery.data ?? [];
+    const periodBuckets = new Map<string, { active: number; passive: number }>();
+
+    for (const tx of transactions) {
+      if (!tx.createdAt) {
+        continue;
+      }
+      const txDate = new Date(tx.createdAt);
+      if (Number.isNaN(txDate.getTime()) || txDate < startDate || txDate > now) {
+        continue;
+      }
+      if (tx.status !== 'completed') {
+        continue;
+      }
+
+      const amount = Number(tx.amount) || 0;
+      const isActive =
+        (tx.type === 'commission' && tx.level === 1) ||
+        (tx.type === 'fund_credit' && tx.incomeType === 'active');
+      const isPassive =
+        (tx.type === 'commission' &&
+          typeof tx.level === 'number' &&
+          tx.level >= 2 &&
+          tx.level <= 120) ||
+        (tx.type === 'fund_credit' && tx.incomeType === 'passive');
+
+      if (!isActive && !isPassive) {
+        continue;
+      }
+
+      const key = toLocalDateKey(txDate);
+      const bucket = periodBuckets.get(key) ?? { active: 0, passive: 0 };
+      if (isActive) {
+        bucket.active += amount;
+      }
+      if (isPassive) {
+        bucket.passive += amount;
+      }
+      periodBuckets.set(key, bucket);
+    }
+
+    const series: EarningChartSeriesPoint[] = Array.from(
+      { length: days },
+      (_, i) => {
+        const d = new Date(startDate);
+        d.setDate(startDate.getDate() + i);
+        d.setHours(0, 0, 0, 0);
+        const key = toLocalDateKey(d);
+        const bucket = periodBuckets.get(key);
+        return {
+          date: key,
+          label: d.toLocaleDateString('en-IN', {
+            month: 'short',
+            day: 'numeric',
+          }),
+          active: bucket?.active ?? 0,
+          passive: bucket?.passive ?? 0,
+        };
+      },
+    );
+
+    const totalActive = series.reduce((sum, item) => sum + item.active, 0);
+    const totalPassive = series.reduce((sum, item) => sum + item.passive, 0);
+
+    return {
+      series,
+      totalActive,
+      totalPassive,
+      totalEarnings: totalActive + totalPassive,
+    };
+  }, [commissionTransactionsQuery.data, earningsPeriod]);
 
   const latestPayout = payoutHistoryQuery.data?.payouts?.[0] ?? null;
 
@@ -1314,92 +1474,279 @@ export default function HomeScreen(): React.ReactElement {
         </Pressable>
       ) : null}
 
-      {/* 7-Day Referrals Chart */}
+      {/* Card 1: My 7 Days Referrals */}
       <View style={styles.sectionBlock}>
         <Card style={styles.chartCard}>
           <View style={styles.chartCardHeader}>
-            <View>
-              <Text style={styles.chartCardTitle}>7-Day Referrals</Text>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.chartCardTitle}>My 7 Days Referrals</Text>
               <Text style={styles.chartCardSubtitle}>
                 Direct & indirect referral activity
               </Text>
             </View>
-            {!referralStatsQuery.isLoading && !referralStatsQuery.isError ? (
-              <Badge label={`${referral7DayTotal} total`} tone="accent" />
-            ) : null}
           </View>
 
           {referralStatsQuery.isLoading ? (
-            <SkeletonBlock height={116} borderRadius={radius.md} />
+            <View style={styles.chartLoadingStack}>
+              <View style={styles.statSummaryRow}>
+                <SkeletonBlock height={62} style={{ flex: 1 }} />
+                <SkeletonBlock height={62} style={{ flex: 1 }} />
+                <SkeletonBlock height={62} style={{ flex: 1 }} />
+              </View>
+              <SkeletonBlock height={132} borderRadius={radius.md} />
+            </View>
           ) : referralStatsQuery.isError ? (
             <InlineRetryNotice
               message="Unable to load referral statistics."
               onRetry={() => void referralStatsQuery.refetch()}
             />
           ) : (
-            <MiniBarChart
-              data={referralStatsQuery.data ?? []}
-              emptyLabel="No referral activity recorded in the last 7 days."
-            />
+            <>
+              <View style={styles.statSummaryRow}>
+                <View style={styles.statSummaryBox}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.statSummaryValue, { color: '#2563EB' }]}
+                  >
+                    {referralTotals.direct}
+                  </Text>
+                  <Text numberOfLines={2} style={styles.statSummaryLabel}>
+                    Direct Referrals
+                  </Text>
+                </View>
+                <View style={styles.statSummaryBox}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.statSummaryValue, { color: '#059669' }]}
+                  >
+                    {referralTotals.indirect}
+                  </Text>
+                  <Text numberOfLines={2} style={styles.statSummaryLabel}>
+                    Indirect Referrals
+                  </Text>
+                </View>
+                <View style={styles.statSummaryBox}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.statSummaryValue, { color: '#CC3E00' }]}
+                  >
+                    {referralTotals.total}
+                  </Text>
+                  <Text numberOfLines={2} style={styles.statSummaryLabel}>
+                    Total Referrals
+                  </Text>
+                </View>
+              </View>
+
+              <GroupedBarChart
+                data={referralStatsQuery.data ?? []}
+                primaryLabel="Direct Referrals"
+                secondaryLabel="Indirect Referrals"
+                primaryColor="#3B82F6"
+                secondaryColor="#10B981"
+                emptyLabel="No referral activity recorded in the last 7 days."
+              />
+            </>
           )}
         </Card>
       </View>
 
-      {/* Downline Stats with Period Toggle */}
+      {/* Card 2: Package Buyers by Referral Level (Package + Super Package) */}
       <View style={styles.sectionBlock}>
         <Card style={styles.chartCard}>
           <View style={styles.chartCardHeader}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.chartCardTitle}>Downline Activity</Text>
+              <Text style={styles.chartCardTitle}>
+                Package Buyers by Referral Level (Package + Super Package)
+              </Text>
               <Text style={styles.chartCardSubtitle}>
-                Activity overview by selected period
+                Combined regular & super package downline buyers
               </Text>
             </View>
           </View>
 
-          <SegmentedTabs
-            options={PERIOD_OPTIONS}
+          <PeriodChipRow
+            label="Regular Packages Period"
             value={downlinePeriod}
-            onChange={(next) => {
-              void tapLight();
-              setDownlinePeriod(next);
-            }}
-            size="sm"
+            onChange={setDownlinePeriod}
+            activeColor="#059669"
           />
 
-          {downlineStatsQuery.isLoading ? (
-            <View style={{ gap: spacing.md }}>
-              <View style={styles.downlineMetricsRow}>
-                <SkeletonBlock height={56} style={{ flex: 1 }} />
-                <SkeletonBlock height={56} style={{ flex: 1 }} />
+          <PeriodChipRow
+            label="Super Packages Period"
+            value={superDownlinePeriod}
+            onChange={setSuperDownlinePeriod}
+            activeColor="#059669"
+          />
+
+          {downlineStatsQuery.isLoading || superDownlineStatsQuery.isLoading ? (
+            <View style={styles.chartLoadingStack}>
+              <View style={styles.statSummaryRow}>
+                <SkeletonBlock height={62} style={{ flex: 1 }} />
+                <SkeletonBlock height={62} style={{ flex: 1 }} />
+                <SkeletonBlock height={62} style={{ flex: 1 }} />
               </View>
-              <SkeletonBlock height={110} borderRadius={radius.md} />
+              <SkeletonBlock height={132} borderRadius={radius.md} />
             </View>
-          ) : downlineStatsQuery.isError ? (
+          ) : downlineStatsQuery.isError && superDownlineStatsQuery.isError ? (
             <InlineRetryNotice
-              message="Unable to load downline activity."
-              onRetry={() => void downlineStatsQuery.refetch()}
+              message="Unable to load package buyer statistics."
+              onRetry={() => {
+                void downlineStatsQuery.refetch();
+                void superDownlineStatsQuery.refetch();
+              }}
             />
           ) : (
             <>
-              <View style={styles.downlineMetricsRow}>
-                <View style={styles.downlineMetricBox}>
-                  <Text style={styles.downlineMetricLabel}>Unique Buyers</Text>
-                  <Text style={styles.downlineMetricValue}>
-                    {downlineStatsQuery.data?.totalUniqueBuyers ?? 0}
+              {downlineStatsQuery.isError ? (
+                <InlineRetryNotice
+                  message="Regular package buyer stats couldn't load. Showing super package data."
+                  onRetry={() => void downlineStatsQuery.refetch()}
+                />
+              ) : null}
+
+              {superDownlineStatsQuery.isError ? (
+                <InlineRetryNotice
+                  message="Super package buyer stats couldn't load. Showing regular package data."
+                  onRetry={() => void superDownlineStatsQuery.refetch()}
+                />
+              ) : null}
+
+              <View style={styles.statSummaryRow}>
+                <View style={styles.statSummaryBox}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.statSummaryValue, { color: '#D97706' }]}
+                  >
+                    {combinedDownlineCounts.direct}
+                  </Text>
+                  <Text numberOfLines={2} style={styles.statSummaryLabel}>
+                    Direct Buyers
                   </Text>
                 </View>
-                <View style={styles.downlineMetricBox}>
-                  <Text style={styles.downlineMetricLabel}>Active Downline</Text>
-                  <Text style={styles.downlineMetricValue}>
-                    {downlineStatsQuery.data?.uniqueSuccessfulDownline ?? 0}
+                <View style={styles.statSummaryBox}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.statSummaryValue, { color: '#DB2777' }]}
+                  >
+                    {combinedDownlineCounts.indirect}
+                  </Text>
+                  <Text numberOfLines={2} style={styles.statSummaryLabel}>
+                    Indirect Buyers
+                  </Text>
+                </View>
+                <View style={styles.statSummaryBox}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.statSummaryValue, { color: '#059669' }]}
+                  >
+                    {combinedDownlineCounts.total}
+                  </Text>
+                  <Text numberOfLines={2} style={styles.statSummaryLabel}>
+                    Total Buyers
                   </Text>
                 </View>
               </View>
 
-              <MiniBarChart
-                data={downlineStatsQuery.data?.data ?? []}
-                emptyLabel="No downline activity recorded for this period."
+              <GroupedBarChart
+                data={combinedDownlineData}
+                primaryLabel="Direct Package Buyers"
+                secondaryLabel="Indirect Package Buyers"
+                primaryColor="#F59E0B"
+                secondaryColor="#EC4899"
+                emptyLabel="No package buyer activity recorded for this period."
+              />
+            </>
+          )}
+        </Card>
+      </View>
+
+      {/* Card 3: Earning Breakdown */}
+      <View style={styles.sectionBlock}>
+        <Card style={styles.chartCard}>
+          <View style={styles.chartCardHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.chartCardTitle}>
+                {getEarningsPeriodTitle(earningsPeriod)}
+              </Text>
+              <Text style={styles.chartCardSubtitle}>
+                Active (Level 1) & passive (Level 2+) commission earnings
+              </Text>
+            </View>
+          </View>
+
+          <PeriodChipRow
+            value={earningsPeriod}
+            onChange={setEarningsPeriod}
+            activeColor="#2563EB"
+          />
+
+          {commissionTransactionsQuery.isLoading ? (
+            <View style={styles.chartLoadingStack}>
+              <View style={styles.earningCardsCol}>
+                <SkeletonBlock height={76} borderRadius={radius.md} />
+                <SkeletonBlock height={76} borderRadius={radius.md} />
+                <SkeletonBlock height={76} borderRadius={radius.md} />
+              </View>
+              <SkeletonBlock height={172} borderRadius={radius.md} />
+            </View>
+          ) : commissionTransactionsQuery.isError ? (
+            <InlineRetryNotice
+              message="Unable to load earning breakdown."
+              onRetry={() => void commissionTransactionsQuery.refetch()}
+            />
+          ) : (
+            <>
+              <View style={styles.earningCardsCol}>
+                <View style={[styles.earningCard, styles.earningCardBlue]}>
+                  <Text style={[styles.earningCardLabel, { color: '#2563EB' }]}>
+                    Active Income
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.earningCardValue, { color: '#1D4ED8' }]}
+                  >
+                    {formatMoney(earningsBreakdown.totalActive)}
+                  </Text>
+                  <Text style={[styles.earningCardSub, { color: '#3B82F6' }]}>
+                    Level 1 Commissions
+                  </Text>
+                </View>
+
+                <View style={[styles.earningCard, styles.earningCardGreen]}>
+                  <Text style={[styles.earningCardLabel, { color: '#059669' }]}>
+                    Passive Income
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.earningCardValue, { color: '#047857' }]}
+                  >
+                    {formatMoney(earningsBreakdown.totalPassive)}
+                  </Text>
+                  <Text style={[styles.earningCardSub, { color: '#10B981' }]}>
+                    Level 2+ Commissions
+                  </Text>
+                </View>
+
+                <View style={[styles.earningCard, styles.earningCardPurple]}>
+                  <Text style={[styles.earningCardLabel, { color: '#7C3AED' }]}>
+                    Total Earnings
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.earningCardValue, { color: '#6D28D9' }]}
+                  >
+                    {formatMoney(earningsBreakdown.totalEarnings)}
+                  </Text>
+                  <Text style={[styles.earningCardSub, { color: '#8B5CF6' }]}>
+                    {`${getEarningsPeriodShortLabel(earningsPeriod)} Total`}
+                  </Text>
+                </View>
+              </View>
+
+              <EarningLineChart
+                series={earningsBreakdown.series}
+                emptyLabel="No commission earnings recorded for this period."
               />
             </>
           )}
@@ -1824,125 +2171,83 @@ const styles = StyleSheet.create({
     color: colors.text.muted,
     marginTop: 1,
   },
-  chartWrap: {
+  chartLoadingStack: {
     gap: spacing.md,
-    paddingTop: spacing.xs,
   },
-  chartBarsRow: {
+  statSummaryRow: {
     flexDirection: 'row',
-    alignItems: 'flex-end',
-    justifyContent: 'space-between',
-    gap: spacing.xs,
-  },
-  chartBarColumn: {
-    flex: 1,
-    alignItems: 'center',
-    gap: 4,
-  },
-  chartBarValue: {
-    fontFamily: fonts.semiBold,
-    fontSize: 10,
-    lineHeight: 13,
-    color: colors.text.secondary,
-    fontVariant: ['tabular-nums'],
-    minHeight: 13,
-  },
-  chartBarTrack: {
-    width: '100%',
-    justifyContent: 'flex-end',
-    alignItems: 'center',
-  },
-  chartBarStack: {
-    width: '68%',
-    maxWidth: 26,
-    borderRadius: radius.xs,
-    overflow: 'hidden',
-    justifyContent: 'flex-end',
-  },
-  chartBarDirect: {
-    width: '100%',
-    backgroundColor: colors.brand.solid,
-  },
-  chartBarIndirect: {
-    width: '100%',
-    backgroundColor: colors.brand.softBorder,
-  },
-  chartBarZero: {
-    width: '56%',
-    maxWidth: 22,
-    height: 3,
-    borderRadius: radius.full,
-    backgroundColor: colors.slate[200],
-  },
-  chartBarLabel: {
-    fontFamily: fonts.medium,
-    fontSize: 10,
-    lineHeight: 13,
-    color: colors.text.muted,
-  },
-  chartLegend: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.lg,
-  },
-  legendItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs + 2,
-  },
-  legendDot: {
-    width: 8,
-    height: 8,
-    borderRadius: radius.full,
-  },
-  legendText: {
-    fontFamily: fonts.medium,
-    fontSize: 12,
-    lineHeight: 16,
-    color: colors.text.secondary,
-  },
-  chartEmpty: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.xl,
     gap: spacing.sm,
-    backgroundColor: colors.slate[50],
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.slate[200],
   },
-  chartEmptyText: {
-    ...typography.caption,
-    color: colors.text.muted,
-    textAlign: 'center',
-    paddingHorizontal: spacing.lg,
-  },
-  downlineMetricsRow: {
-    flexDirection: 'row',
-    gap: spacing.sm + 2,
-  },
-  downlineMetricBox: {
+  statSummaryBox: {
     flex: 1,
     backgroundColor: colors.slate[50],
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.slate[200],
-    padding: spacing.md,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
     gap: 2,
   },
-  downlineMetricLabel: {
-    fontFamily: fonts.medium,
-    fontSize: 12,
-    lineHeight: 16,
-    color: colors.text.muted,
-  },
-  downlineMetricValue: {
+  statSummaryValue: {
     fontFamily: fonts.bold,
     fontSize: 20,
-    lineHeight: 26,
-    color: colors.text.primary,
+    lineHeight: 25,
     fontVariant: ['tabular-nums'],
+  },
+  statSummaryLabel: {
+    fontFamily: fonts.medium,
+    fontSize: 11,
+    lineHeight: 14,
+    color: colors.text.secondary,
+    textAlign: 'center',
+  },
+  earningCardsCol: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  earningCard: {
+    flex: 1,
+    minWidth: 100,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  earningCardBlue: {
+    backgroundColor: '#EFF6FF',
+    borderColor: '#BFDBFE',
+  },
+  earningCardGreen: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
+  },
+  earningCardPurple: {
+    backgroundColor: '#FAF5FF',
+    borderColor: '#E9D5FF',
+  },
+  earningCardLabel: {
+    fontFamily: fonts.semiBold,
+    fontSize: 11,
+    lineHeight: 15,
+    textAlign: 'center',
+  },
+  earningCardValue: {
+    fontFamily: fonts.bold,
+    fontSize: 18,
+    lineHeight: 24,
+    fontVariant: ['tabular-nums'],
+  },
+  earningCardSub: {
+    fontFamily: fonts.medium,
+    fontSize: 10,
+    lineHeight: 13,
+    textAlign: 'center',
   },
   horizontalScrollContent: {
     gap: spacing.md,

@@ -395,54 +395,55 @@ export default function NotificationsScreen(): React.ReactElement {
     const isDeleting = deletingId === item._id;
 
     return (
-      <Pressable
-        onPress={() => handleRowPress(item)}
-        accessibilityRole="button"
-        accessibilityLabel={`${item.isRead ? '' : 'Unread. '}${item.title}. ${item.message}`}
-        style={({ pressed }) => [
-          styles.row,
-          !item.isRead && styles.rowUnread,
-          pressed && styles.rowPressed,
-        ]}
-      >
+      <View style={[styles.row, !item.isRead && styles.rowUnread]}>
         {!item.isRead ? <View style={styles.unreadAccentBar} /> : null}
 
-        <View
-          style={[
-            styles.iconCircle,
-            { backgroundColor: iconMeta.bg, borderColor: iconMeta.border },
+        <Pressable
+          onPress={() => handleRowPress(item)}
+          accessibilityRole="button"
+          accessibilityLabel={`${item.isRead ? '' : 'Unread. '}${item.title}. ${item.message}`}
+          style={({ pressed }) => [
+            styles.rowMainPressable,
+            pressed && styles.rowPressed,
           ]}
         >
-          {iconMeta.icon}
-        </View>
-
-        <View style={styles.rowBody}>
-          <View style={styles.rowTopLine}>
-            <Text
-              numberOfLines={2}
-              style={[
-                styles.rowTitle,
-                !item.isRead && styles.rowTitleUnread,
-              ]}
-            >
-              {item.title}
-            </Text>
-            {!item.isRead ? (
-              <View style={styles.unreadDot} accessibilityLabel="Unread" />
-            ) : null}
+          <View
+            style={[
+              styles.iconCircle,
+              { backgroundColor: iconMeta.bg, borderColor: iconMeta.border },
+            ]}
+          >
+            {iconMeta.icon}
           </View>
 
-          <Text style={styles.rowMessage}>{item.message}</Text>
+          <View style={styles.rowBody}>
+            <View style={styles.rowTopLine}>
+              <Text
+                numberOfLines={2}
+                style={[
+                  styles.rowTitle,
+                  !item.isRead && styles.rowTitleUnread,
+                ]}
+              >
+                {item.title}
+              </Text>
+              {!item.isRead ? (
+                <View style={styles.unreadDot} accessibilityLabel="Unread" />
+              ) : null}
+            </View>
 
-          <View style={styles.rowMetaLine}>
-            <Text style={styles.rowTime}>
-              {formatRelativeTime(item.createdAt)}
-            </Text>
-            <Text style={styles.rowTypeBadge}>
-              {item.type.charAt(0).toUpperCase() + item.type.slice(1)}
-            </Text>
+            <Text style={styles.rowMessage}>{item.message}</Text>
+
+            <View style={styles.rowMetaLine}>
+              <Text style={styles.rowTime}>
+                {formatRelativeTime(item.createdAt)}
+              </Text>
+              <Text style={styles.rowTypeBadge}>
+                {item.type.charAt(0).toUpperCase() + item.type.slice(1)}
+              </Text>
+            </View>
           </View>
-        </View>
+        </Pressable>
 
         <Pressable
           onPress={() => handleDeletePress(item)}
@@ -461,7 +462,7 @@ export default function NotificationsScreen(): React.ReactElement {
             <Trash2 size={18} color={colors.slate[500]} strokeWidth={1.9} />
           )}
         </Pressable>
-      </Pressable>
+      </View>
     );
   };
 
@@ -724,6 +725,12 @@ const styles = StyleSheet.create({
     position: 'relative',
     overflow: 'hidden',
     ...shadows.subtle,
+  },
+  rowMainPressable: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.md,
   },
   rowUnread: {
     backgroundColor: '#FFFCFA',

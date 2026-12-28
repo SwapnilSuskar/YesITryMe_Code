@@ -4,9 +4,17 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { ApiError } from '../utils/ApiError.js';
 
+// Helper: only the account owner or an admin may access a user's nominee record
+function ensureNomineeAccess(req, userId) {
+  if (req.user?.role !== 'admin' && req.user?.userId !== userId) {
+    throw new ApiError(403, 'Not authorized to access this nominee record');
+  }
+}
+
 // Get nominee information for a user
 export const getNominee = asyncHandler(async (req, res) => {
   const { userId } = req.params;
+  ensureNomineeAccess(req, userId);
 
   // Check if user exists
   const user = await User.findOne({ userId });
@@ -24,6 +32,7 @@ export const getNominee = asyncHandler(async (req, res) => {
 // Create or update nominee information
 export const createOrUpdateNominee = asyncHandler(async (req, res) => {
   const { userId } = req.params;
+  ensureNomineeAccess(req, userId);
   const { name, bloodRelation, mobile, address } = req.body;
 
   // Check if user exists
@@ -58,6 +67,7 @@ export const createOrUpdateNominee = asyncHandler(async (req, res) => {
 // Delete nominee information
 export const deleteNominee = asyncHandler(async (req, res) => {
   const { userId } = req.params;
+  ensureNomineeAccess(req, userId);
 
   // Check if user exists
   const user = await User.findOne({ userId });

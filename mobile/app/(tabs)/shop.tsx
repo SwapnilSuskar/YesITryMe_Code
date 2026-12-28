@@ -161,96 +161,102 @@ const ProductCard = React.memo(function ProductCard({
   const canAdd = Boolean(lowestOption);
 
   return (
-    <Pressable
-      onPress={onPress}
-      accessibilityRole="button"
-      accessibilityLabel={`${product.title}, ${lowestOption ? formatMoney(lowestOption.price) : 'View details'}`}
-      style={({ pressed }) => [
-        styles.productCard,
-        { width: CARD_WIDTH },
-        pressed && styles.productCardPressed,
-      ]}
-    >
-      <View style={styles.imageContainer}>
-        {imageUrl ? (
-          <Image
-            source={{ uri: imageUrl }}
-            style={styles.productImage}
-            contentFit="cover"
-            transition={200}
-            cachePolicy="memory-disk"
-          />
-        ) : (
-          <View style={styles.imageFallback}>
-            <ShoppingBag size={28} color={colors.slate[300]} strokeWidth={1.6} />
-          </View>
-        )}
+    <View style={[styles.productCard, { width: CARD_WIDTH }]}>
+      <Pressable
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel={`${product.title}, ${lowestOption ? formatMoney(lowestOption.price) : 'View details'}`}
+        style={({ pressed }) => [
+          styles.productCardTopPressable,
+          pressed && styles.productCardPressed,
+        ]}
+      >
+        <View style={styles.imageContainer}>
+          {imageUrl ? (
+            <Image
+              source={{ uri: imageUrl }}
+              style={styles.productImage}
+              contentFit="cover"
+              transition={200}
+              cachePolicy="memory-disk"
+            />
+          ) : (
+            <View style={styles.imageFallback}>
+              <ShoppingBag size={28} color={colors.slate[300]} strokeWidth={1.6} />
+            </View>
+          )}
 
-        {product.featured ? (
-          <View style={styles.featuredBadge}>
-            <Sparkles size={10} color={colors.white} strokeWidth={2.5} />
-            <Text style={styles.featuredBadgeText}>Featured</Text>
-          </View>
-        ) : null}
+          {product.featured ? (
+            <View style={styles.featuredBadge}>
+              <Sparkles size={10} color={colors.white} strokeWidth={2.5} />
+              <Text style={styles.featuredBadgeText}>Featured</Text>
+            </View>
+          ) : null}
 
-        {hasMultipleVariants ? (
-          <View style={styles.variantCountBadge}>
-            <Text style={styles.variantCountText}>
-              {product.pricing.length} options
-            </Text>
-          </View>
-        ) : null}
-      </View>
-
-      <View style={styles.cardBody}>
-        <Text style={styles.cardCategory} numberOfLines={1}>
-          {categoryName}
-        </Text>
-        <Text style={styles.cardTitle} numberOfLines={2}>
-          {product.title}
-        </Text>
-
-        <View style={styles.cardFooter}>
-          <View style={styles.priceWrap}>
-            {hasMultipleVariants ? (
-              <Text style={styles.priceFrom}>From</Text>
-            ) : null}
-            <Text style={styles.cardPrice} numberOfLines={1}>
-              {lowestOption ? formatMoney(lowestOption.price) : '—'}
-            </Text>
-          </View>
-
-          {canAdd ? (
-            <Pressable
-              onPress={(event) => {
-                event.stopPropagation();
-                onQuickAdd();
-              }}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={`Add ${product.title} to cart`}
-              style={({ pressed }) => [
-                styles.addButton,
-                isJustAdded && styles.addButtonSuccess,
-                pressed && !isJustAdded && styles.addButtonPressed,
-              ]}
-            >
-              {isJustAdded ? (
-                <>
-                  <Check size={13} color={colors.white} strokeWidth={2.8} />
-                  <Text style={styles.addButtonTextActive}>Added</Text>
-                </>
-              ) : (
-                <>
-                  <Plus size={13} color={colors.brand.solid} strokeWidth={2.6} />
-                  <Text style={styles.addButtonText}>Add</Text>
-                </>
-              )}
-            </Pressable>
+          {hasMultipleVariants ? (
+            <View style={styles.variantCountBadge}>
+              <Text style={styles.variantCountText}>
+                {product.pricing.length} options
+              </Text>
+            </View>
           ) : null}
         </View>
+
+        <View style={styles.cardInfo}>
+          <Text style={styles.cardCategory} numberOfLines={1}>
+            {categoryName}
+          </Text>
+          <Text style={styles.cardTitle} numberOfLines={2}>
+            {product.title}
+          </Text>
+        </View>
+      </Pressable>
+
+      <View style={styles.cardFooter}>
+        <Pressable
+          onPress={onPress}
+          accessibilityRole="button"
+          accessibilityLabel={`View ${product.title}, ${lowestOption ? formatMoney(lowestOption.price) : 'details'}`}
+          style={({ pressed }) => [
+            styles.priceWrap,
+            pressed && styles.productCardPressed,
+          ]}
+        >
+          {hasMultipleVariants ? (
+            <Text style={styles.priceFrom}>From</Text>
+          ) : null}
+          <Text style={styles.cardPrice} numberOfLines={1}>
+            {lowestOption ? formatMoney(lowestOption.price) : '—'}
+          </Text>
+        </Pressable>
+
+        {canAdd ? (
+          <Pressable
+            onPress={onQuickAdd}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`Add ${product.title} to cart`}
+            style={({ pressed }) => [
+              styles.addButton,
+              isJustAdded && styles.addButtonSuccess,
+              pressed && !isJustAdded && styles.addButtonPressed,
+            ]}
+          >
+            {isJustAdded ? (
+              <>
+                <Check size={13} color={colors.white} strokeWidth={2.8} />
+                <Text style={styles.addButtonTextActive}>Added</Text>
+              </>
+            ) : (
+              <>
+                <Plus size={13} color={colors.brand.solid} strokeWidth={2.6} />
+                <Text style={styles.addButtonText}>Add</Text>
+              </>
+            )}
+          </Pressable>
+        ) : null}
       </View>
-    </Pressable>
+    </View>
   );
 });
 
@@ -1009,6 +1015,9 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     ...shadows.card,
   },
+  productCardTopPressable: {
+    flex: 1,
+  },
   productCardPressed: {
     opacity: 0.92,
     transform: [{ scale: 0.99 }],
@@ -1061,10 +1070,9 @@ const styles = StyleSheet.create({
     fontSize: 10,
     color: colors.white,
   },
-  cardBody: {
-    padding: spacing.md,
-    flex: 1,
-    justifyContent: 'space-between',
+  cardInfo: {
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.md,
     gap: spacing.xs,
   },
   cardCategory: {
@@ -1085,7 +1093,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'flex-end',
     justifyContent: 'space-between',
-    marginTop: spacing.xs,
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.md,
+    paddingTop: spacing.sm,
     gap: spacing.xs,
   },
   priceWrap: {

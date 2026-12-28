@@ -28,9 +28,11 @@ import {
   uploadProfilePhoto,
   updateProfilePhoto,
   debugOtpStore,
+  getCurrentUser,
+  deleteAccount,
 } from "../controllers/authController.js";
 import { otpLimiter } from "../middleware/rateLimiter.js";
-import { protect } from "../middleware/authMiddleware.js";
+import { protect, admin } from "../middleware/authMiddleware.js";
 
 const router = express.Router();
 
@@ -104,8 +106,12 @@ router.post("/check-mobile", checkMobileExists);
 router.post("/forgot-password/send-otp", otpLimiter, sendForgotPasswordOtp);
 // @route   POST /api/auth/forgot-password/reset
 router.post("/forgot-password/reset", resetPasswordWithOtp);
-// @route   GET /api/auth/debug/otp-store
-router.get("/debug/otp-store", debugOtpStore);
+// @route   GET /api/auth/debug/otp-store (protected admin, disabled in production)
+router.get("/debug/otp-store", protect, admin, debugOtpStore);
+// @route   GET /api/auth/me
+router.get("/me", protect, getCurrentUser);
+// @route   DELETE /api/auth/account
+router.delete("/account", protect, deleteAccount);
 // @route   POST /api/auth/admin/send-otp
 router.post("/admin/send-otp", otpLimiter, adminSendOtp);
 // @route   POST /api/auth/admin/login
@@ -118,9 +124,9 @@ router.get("/motivation-quotes/active", getActiveMotivationQuote);
 // @route   GET /api/auth/gallery-images/active
 router.get("/gallery-images/active", getActiveGalleryImages);
 // @route   PATCH /api/auth/motivation-quotes/:id/toggle
-router.patch("/motivation-quotes/:id/toggle", toggleMotivationQuoteStatus);
+router.patch("/motivation-quotes/:id/toggle", protect, admin, toggleMotivationQuoteStatus);
 // @route   DELETE /api/auth/motivation-quotes/:id
-router.delete("/motivation-quotes/:id", deleteMotivationQuote);
+router.delete("/motivation-quotes/:id", protect, admin, deleteMotivationQuote);
 // Twilio webhook endpoints
 router.post("/twilio/incoming", handleTwilioIncoming);
 router.post("/twilio/status-callback", handleTwilioStatusCallback);

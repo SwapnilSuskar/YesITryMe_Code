@@ -1,33 +1,59 @@
+import crypto from "crypto";
 import twilio from "twilio";
+import SignupOtp from "../models/SignupOtp.js";
 
-// In-memory OTP store for demo (replace with DB or cache in production)
-const otpStore = {};
+const OTP_TTL_MS = 5 * 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;
+
+function hashOtp(mobile, otp) {
+  const secret = process.env.JWT_SECRET || "yesitryme-otp-fallback";
+  return crypto
+    .createHmac("sha256", secret)
+    .update(`${mobile}:${String(otp).trim()}`)
+    .digest("hex");
+}
+
+function getTwilioConfig() {
+  const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
+  const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
+  const fromNumber = process.env.TWILIO_PHONE_NUMBER?.trim();
+  const isPlaceholder = (v) => !v || v.startsWith("your_");
+  if (isPlaceholder(accountSid) || isPlaceholder(authToken) || isPlaceholder(fromNumber)) {
+    return null;
+  }
+  return { accountSid, authToken, fromNumber };
+}
+
+async function storeSignupOtp(mobile, otp) {
+  const otpHash = hashOtp(mobile, otp);
+  const expiresAt = new Date(Date.now() + OTP_TTL_MS);
+  await SignupOtp.findOneAndUpdate(
+    { mobile },
+    { $set: { otpHash, expiresAt, attempts: 0 } },
+    { upsert: true, new: true }
+  );
+}
 
 export const generateAndSendOtp = async (mobile) => {
   try {
     if (!mobile || !/^\d{10}$/.test(mobile)) {
       throw new Error("Valid 10-digit mobile number is required.");
     }
-    // Generate 6-digit OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    // Store OTP in memory (expires in 5 min)
-    otpStore[mobile] = { otp, expires: Date.now() + 5 * 60 * 1000 };
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    await storeSignupOtp(mobile, otp);
 
-    const accountSid = process.env.TWILIO_ACCOUNT_SID;
-    const authToken = process.env.TWILIO_AUTH_TOKEN;
-    const fromNumber = process.env.TWILIO_PHONE_NUMBER;
-    if (!accountSid || !authToken || !fromNumber) {
+    const twilioConfig = getTwilioConfig();
+    if (!twilioConfig) {
       throw new Error("Twilio credentials not set in environment.");
     }
-    const client = twilio(accountSid, authToken);
+    const client = twilio(twilioConfig.accountSid, twilioConfig.authToken);
     const toNumber = `+91${mobile}`;
     const message = `Your YesITryMe OTP is: ${otp}. It is valid for 5 minutes.`;
     await client.messages.create({
       body: message,
-      from: fromNumber,
+      from: twilioConfig.fromNumber,
       to: toNumber,
     });
-    // console.log(`OTP ${otp} sent to ${mobile}`);
     return true;
   } catch (error) {
     console.error("Failed to generate/send OTP:", error.message);
@@ -35,24 +61,31 @@ export const generateAndSendOtp = async (mobile) => {
   }
 };
 
-export const verifyOtp = (mobile, otp) => {
-  const record = otpStore[mobile];
+export const verifyOtp = async (mobile, otp) => {
+  const record = await SignupOtp.findOne({ mobile });
   if (!record) {
-    // console.log(`No OTP record found for mobile: ${mobile}`);
     return false;
   }
-  if (record.otp !== otp) {
-    // console.log(`OTP mismatch for mobile: ${mobile}. Expected: ${record.otp}, Received: ${otp}`);
+  if (Date.now() > new Date(record.expiresAt).getTime()) {
+    await SignupOtp.deleteOne({ _id: record._id });
     return false;
   }
-  if (Date.now() > record.expires) {
-    // console.log(`OTP expired for mobile: ${mobile}`);
-    delete otpStore[mobile];
+  if (record.attempts >= MAX_OTP_ATTEMPTS) {
+    await SignupOtp.deleteOne({ _id: record._id });
     return false;
   }
-  // OTP is valid, remove it
-  // console.log(`OTP verified successfully for mobile: ${mobile}`);
-  delete otpStore[mobile];
+
+  const expectedHash = hashOtp(mobile, otp);
+  const a = Buffer.from(record.otpHash, "hex");
+  const b = Buffer.from(expectedHash, "hex");
+  const matches = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+  if (!matches) {
+    await SignupOtp.updateOne({ _id: record._id }, { $inc: { attempts: 1 } });
+    return false;
+  }
+
+  await SignupOtp.deleteOne({ _id: record._id });
   return true;
 };
 
@@ -60,37 +93,47 @@ export const sendSignupOtp = async (req, res) => {
   try {
     const { mobile } = req.body;
     if (!mobile || !/^\d{10}$/.test(mobile)) {
-      console.log("❌ Invalid mobile number:", mobile);
       return res
         .status(400)
         .json({ message: "Valid 10-digit mobile number is required." });
     }
 
-    // Generate OTP but don't send via SMS
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    await storeSignupOtp(mobile, otp);
 
-    // Store OTP in memory (expires in 5 min)
-    otpStore[mobile] = { otp, expires: Date.now() + 5 * 60 * 1000 };
+    const twilioConfig = getTwilioConfig();
+    if (twilioConfig) {
+      const client = twilio(twilioConfig.accountSid, twilioConfig.authToken);
+      await client.messages.create({
+        body: `Your YesITryMe OTP is: ${otp}. It is valid for 5 minutes.`,
+        from: twilioConfig.fromNumber,
+        to: `+91${mobile}`,
+      });
 
-    // Return OTP in response instead of sending SMS
-    res.status(200).json({
+      return res.status(200).json({
+        message: "OTP sent successfully!",
+        expiresIn: "5 minutes",
+      });
+    }
+
+    // Backward-compatible fallback while Twilio credentials are not configured,
+    // so live signup continues working without disruption.
+    console.warn(
+      "[OTP] Twilio credentials are not configured; returning OTP in response for backward compatibility."
+    );
+    return res.status(200).json({
       message: "OTP generated successfully!",
-      otp: otp, // Include OTP in response for frontend display
+      otp,
       expiresIn: "5 minutes",
     });
   } catch (error) {
-    console.error("sendSignupOtp error:", error);
-    console.error("Error details:", {
-      message: error.message,
-      code: error.code,
-      status: error.status,
-      moreInfo: error.moreInfo,
-    });
-
-    res.status(500).json({
+    console.error("sendSignupOtp error:", error.message);
+    return res.status(500).json({
       message: "Failed to generate OTP.",
-      error: error.message,
-      code: error.code || "UNKNOWN",
+      error:
+        process.env.NODE_ENV === "development"
+          ? error.message
+          : "Internal server error",
     });
   }
 };
@@ -106,7 +149,7 @@ export const verifySignupOtp = async (req, res) => {
       });
     }
 
-    const isValid = verifyOtp(mobile, otp);
+    const isValid = await verifyOtp(mobile, otp);
 
     if (isValid) {
       res.status(200).json({
@@ -120,10 +163,13 @@ export const verifySignupOtp = async (req, res) => {
       });
     }
   } catch (error) {
-    console.error("verifySignupOtp error:", error);
+    console.error("verifySignupOtp error:", error.message);
     res.status(500).json({
       message: "Failed to verify OTP.",
-      error: error.message,
+      error:
+        process.env.NODE_ENV === "development"
+          ? error.message
+          : "Internal server error",
     });
   }
 };
@@ -131,41 +177,24 @@ export const verifySignupOtp = async (req, res) => {
 // Send User ID and password to user after successful registration
 export const sendUserIdAndPassword = async (mobile, userId, password) => {
   try {
-    console.log("📱 Sending User ID and password to:", mobile);
-    console.log("👤 User ID:", userId);
-    console.log("🔑 Password:", password);
-
-    const accountSid = process.env.TWILIO_ACCOUNT_SID;
-    const authToken = process.env.TWILIO_AUTH_TOKEN;
-    const fromNumber = process.env.TWILIO_PHONE_NUMBER;
-
-    if (!accountSid || !authToken || !fromNumber) {
-      console.error("❌ Twilio credentials not set in environment.");
+    const twilioConfig = getTwilioConfig();
+    if (!twilioConfig) {
+      console.error("Twilio credentials not set in environment.");
       return false;
     }
 
-    const client = twilio(accountSid, authToken);
+    const client = twilio(twilioConfig.accountSid, twilioConfig.authToken);
     const toNumber = `+91${mobile}`;
-
     const message = `Welcome to Your YesITryMe digital marketing opportunity! Your login credentials:\nUser ID: ${userId}\nPassword: ${password}\n\nPlease keep these safe for login. Do not share with anyone.`;
 
-    console.log("📨 Message to be sent:", message);
-
-    const result = await client.messages.create({
+    await client.messages.create({
       body: message,
-      from: fromNumber,
+      from: twilioConfig.fromNumber,
       to: toNumber,
     });
-
-    console.log(
-      "✅ User ID and password sent successfully to",
-      mobile,
-      "SID:",
-      result.sid
-    );
     return true;
   } catch (error) {
-    console.error("❌ Failed to send User ID and password:", error.message);
+    console.error("Failed to send credentials SMS:", error.message);
     return false;
   }
 };

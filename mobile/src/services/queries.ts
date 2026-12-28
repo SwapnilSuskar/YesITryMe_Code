@@ -19,6 +19,8 @@ export const queryKeys = {
     superReferralStats7Days: ['dashboard', 'superReferralStats7Days'] as const,
     superDownlineStats7Days: ['dashboard', 'superDownlineStats7Days'] as const,
     totalSuperPackageBuyers: ['dashboard', 'totalSuperPackageBuyers'] as const,
+    packageCommissionTransactions: (period: string) =>
+      ['dashboard', 'packageCommissionTransactions', period] as const,
     mlmLevel: ['dashboard', 'mlmLevel'] as const,
   },
   wallet: {

@@ -35,6 +35,24 @@ export const protect = async (req, res, next) => {
         });
       }
 
+      if (user.deletedAt || user.isActive === false || user.status === "blocked") {
+        return res.status(403).json({
+          success: false,
+          message: "Your account is blocked or inactive.",
+        });
+      }
+
+      // Backward-compatible token revocation check:
+      // Existing live JWTs without tokenVersion default to 0, matching User.tokenVersion default (0).
+      const tokenVer = decoded.tokenVersion ?? 0;
+      const currentVer = user.tokenVersion ?? 0;
+      if (tokenVer !== currentVer) {
+        return res.status(401).json({
+          success: false,
+          message: "Session expired. Please log in again.",
+        });
+      }
+
       req.user = user;
       next();
     } catch (error) {

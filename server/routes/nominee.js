@@ -5,7 +5,7 @@ import {
   deleteNominee, 
   getAllNominees 
 } from '../controllers/nomineeController.js';
-import { protect } from '../middleware/authMiddleware.js';
+import { protect, admin } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
@@ -19,6 +19,6 @@ router.post('/:userId', protect, createOrUpdateNominee);
 router.delete('/:userId', protect, deleteNominee);
 
 // Get all nominees (Admin only)
-router.get('/', protect, getAllNominees);
+router.get('/', protect, admin, getAllNominees);
 
 export default router;

@@ -7,18 +7,77 @@ import {
   useFonts,
 } from '@expo-google-fonts/inter';
 import NetInfo from '@react-native-community/netinfo';
-import { Platform } from 'react-native';
+import { Platform, Pressable } from 'react-native';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Linking from 'expo-linking';
-import { Stack, router } from 'expo-router';
+import { Stack, router, type Href } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
+import { ArrowLeft } from 'lucide-react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { useAuthStore } from '@/store/useAuthStore';
 import { useNetworkStore } from '@/store/useNetworkStore';
-import { colors, fonts } from '@/theme/tokens';
+import { colors, fonts, touchTarget } from '@/theme/tokens';
+import { tapLight } from '@/utils/haptics';
+
+function getFallbackRoute(routeName: string): Href {
+  if (routeName.startsWith('shop/orders/') && routeName !== 'shop/orders/index') {
+    return '/shop/orders' as Href;
+  }
+  if (routeName.startsWith('shop/')) {
+    return '/(tabs)/shop' as Href;
+  }
+  if (routeName.startsWith('wallet/')) {
+    return '/(tabs)/wallet' as Href;
+  }
+  if (routeName.startsWith('recharge/')) {
+    return '/(tabs)/recharge' as Href;
+  }
+  if (routeName.startsWith('account/') || routeName.startsWith('info/')) {
+    return '/(tabs)/account' as Href;
+  }
+  if (routeName.startsWith('earn/tasks/') && routeName !== 'earn/tasks/index') {
+    return '/earn/tasks' as Href;
+  }
+  return '/(tabs)' as Href;
+}
+
+function StackBackButton({
+  routeName,
+  canGoBack,
+}: {
+  routeName: string;
+  canGoBack: boolean;
+}): React.ReactElement {
+  return (
+    <Pressable
+      onPress={() => {
+        void tapLight();
+        if (canGoBack || router.canGoBack()) {
+          router.back();
+        } else {
+          router.replace(getFallbackRoute(routeName));
+        }
+      }}
+      accessibilityRole="button"
+      accessibilityLabel="Go back"
+      hitSlop={6}
+      style={({ pressed }) => ({
+        width: touchTarget,
+        height: touchTarget,
+        borderRadius: touchTarget / 2,
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginLeft: Platform.OS === 'web' ? 4 : -6,
+        opacity: pressed ? 0.6 : 1,
+      })}
+    >
+      <ArrowLeft size={22} color={colors.slate[900]} strokeWidth={2.2} />
+    </Pressable>
+  );
+}
 
 SplashScreen.preventAutoHideAsync().catch(() => {
   // Ignore if splash screen is already prevented or unavailable
@@ -198,7 +257,7 @@ export default function RootLayout(): React.ReactElement | null {
         <QueryClientProvider client={queryClient}>
           <StatusBar style="dark" />
           <Stack
-            screenOptions={{
+            screenOptions={({ route }) => ({
               contentStyle: { backgroundColor: colors.background },
               headerStyle: { backgroundColor: colors.white },
               headerTintColor: colors.slate[900],
@@ -209,8 +268,14 @@ export default function RootLayout(): React.ReactElement | null {
               },
               headerShadowVisible: false,
               headerBackButtonDisplayMode: 'minimal',
+              headerLeft: ({ canGoBack }) => (
+                <StackBackButton
+                  routeName={route.name}
+                  canGoBack={Boolean(canGoBack)}
+                />
+              ),
               animation: 'slide_from_right',
-            }}
+            })}
           >
             <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
             <Stack.Screen

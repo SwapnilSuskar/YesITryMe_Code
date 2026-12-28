@@ -164,7 +164,7 @@ export async function getReferralTree(): Promise<ReferralTreeData> {
 }
 
 export async function getDownlineStats(
-  period: '7days' | '30days' | 'alltime' = 'alltime',
+  period: '1day' | '7days' | '15days' | 'month' | 'alltime' = 'alltime',
 ): Promise<DownlineStatsResponse> {
   const response = await apiClient.get<DownlineStatsResponse>(
     API_PATHS.auth.downlineStats7Days,

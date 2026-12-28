@@ -24,6 +24,10 @@ import Wallet from "../models/Wallet.js";
 import CoinWallet from "../models/Coin.js";
 import SpecialIncome from "../models/SpecialIncome.js";
 import Payout from "../models/Payout.js";
+import ProductOrder from "../models/ProductOrder.js";
+import Recharge from "../models/Recharge.js";
+import Kyc from "../models/Kyc.js";
+import Nominee from "../models/Nominee.js";
 import multer from "multer";
 import path from "path";
 import cloudinary from "cloudinary";
@@ -149,14 +153,9 @@ export const signup = async (req, res) => {
       email,
       password,
       agreeToTerms,
-      activationDate,
-      status,
     } = req.body;
-    let { role } = req.body;
-    // Only allow 'admin' if explicitly set, otherwise default to 'user'
-    if (role !== "admin") {
-      role = "user";
-    }
+    // Always assign lowest-privilege role on public signup; ignore role/status/activationDate from body.
+    const role = "user";
 
     // Basic validation (model will also validate)
     if (
@@ -385,6 +384,12 @@ export const login = async (req, res) => {
         .json({ message: "Invalid User ID or mobile number." });
     }
 
+    if (user.deletedAt || user.isActive === false || user.status === "blocked") {
+      return res
+        .status(403)
+        .json({ message: "Your account is blocked or inactive." });
+    }
+
     // Check password
     const isPasswordValid = await bcrypt.compare(password, user.password);
     if (!isPasswordValid) {
@@ -393,7 +398,12 @@ export const login = async (req, res) => {
 
     // Generate JWT token
     const token = jwt.sign(
-      { userId: user.userId, email: user.email, role: user.role },
+      {
+        userId: user.userId,
+        email: user.email,
+        role: user.role,
+        tokenVersion: user.tokenVersion ?? 0,
+      },
       process.env.JWT_SECRET,
       { expiresIn: "7d" }
     );
@@ -492,6 +502,13 @@ export const adminLoginWithOtp = async (req, res) => {
       });
     }
 
+    if (user.deletedAt || user.isActive === false || user.status === "blocked") {
+      return res.status(403).json({
+        success: false,
+        message: "This admin account is blocked or inactive.",
+      });
+    }
+
     // Verify OTP
     const isOtpValid = verifyAdminOtp(email, otp);
     if (!isOtpValid) {
@@ -508,6 +525,7 @@ export const adminLoginWithOtp = async (req, res) => {
         email: user.email,
         role: user.role,
         isAdmin: true,
+        tokenVersion: user.tokenVersion ?? 0,
       },
       process.env.JWT_SECRET,
       { expiresIn: "8h" } // 8 hours for admin
@@ -705,8 +723,14 @@ export const resetPasswordWithOtp = async (req, res) => {
   });
 };
 
-// Debug endpoint to check OTP store status
+// Debug endpoint to check OTP store status (disabled in production)
 export const debugOtpStore = async (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(404).json({
+      success: false,
+      message: "Not found",
+    });
+  }
   try {
     const storeStatus = await getOtpStoreStatus();
     res.json({
@@ -718,6 +742,189 @@ export const debugOtpStore = async (req, res) => {
       success: false,
       message: "Failed to get OTP store status",
       error: error.message,
+    });
+  }
+};
+
+// Get authenticated user profile (without password)
+export const getCurrentUser = async (req, res) => {
+  try {
+    const user = await User.findOne({ userId: req.user.userId }).select(
+      "-password"
+    );
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+    res.status(200).json({
+      success: true,
+      user,
+    });
+  } catch (error) {
+    console.error("Error in getCurrentUser:", error.message);
+    res.status(500).json({
+      success: false,
+      message: "Failed to load user profile",
+    });
+  }
+};
+
+// Delete (anonymize) the authenticated user's account while preserving financial ledger & referral tree integrity
+export const deleteAccount = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { password, forfeitBalance = false } = req.body || {};
+
+    if (!password || typeof password !== "string") {
+      return res.status(400).json({
+        success: false,
+        message: "Password confirmation is required to delete your account.",
+      });
+    }
+
+    const user = await User.findOne({ userId });
+    if (!user || user.deletedAt) {
+      return res.status(404).json({
+        success: false,
+        message: "Account not found.",
+      });
+    }
+
+    const isPasswordValid = await bcrypt.compare(password, user.password);
+    if (!isPasswordValid) {
+      return res.status(401).json({
+        success: false,
+        message: "Incorrect password.",
+      });
+    }
+
+    // Block deletion while financial operations are in flight
+    const [pendingPayout, pendingOrder, pendingRecharge, wallet, coinWallet] =
+      await Promise.all([
+        Payout.exists({ userId, status: { $in: ["pending", "approved"] } }),
+        ProductOrder.exists({
+          userId,
+          status: { $in: ["awaiting_payment", "payment_submitted"] },
+        }),
+        Recharge.exists({
+          userId,
+          status: { $in: ["pending", "payment_success", "processing"] },
+        }),
+        Wallet.findOne({ userId }),
+        CoinWallet.findOne({ userId }),
+      ]);
+
+    if (pendingPayout) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Cannot delete account while a payout request is pending or approved.",
+      });
+    }
+    if (pendingOrder) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Cannot delete account while a product order is awaiting payment or verification.",
+      });
+    }
+    if (pendingRecharge) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Cannot delete account while a recharge transaction is in progress.",
+      });
+    }
+
+    const mainBalance = Number(wallet?.balance || 0);
+    const smartBalance = Number(wallet?.smartWalletBalance || 0);
+    const coinBalance = Number(coinWallet?.balance || 0);
+    const hasBalance = mainBalance > 0 || smartBalance > 0 || coinBalance > 0;
+
+    if (hasBalance && !forfeitBalance) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Your account still has a wallet or coin balance. Please withdraw/use it first, or confirm forfeiture to proceed.",
+        balances: {
+          mainWallet: mainBalance,
+          smartWallet: smartBalance,
+          coins: coinBalance,
+        },
+      });
+    }
+
+    const suffix = `${userId}_${Date.now()}`;
+    const unusablePassword = await bcrypt.hash(
+      `${suffix}_${Math.random().toString(36).slice(2)}`,
+      10
+    );
+
+    // Preserve userId node so downline referral genealogy and financial ledgers remain intact.
+    await User.findOneAndUpdate(
+      { userId },
+      {
+        $set: {
+          firstName: "Deleted",
+          lastName: "User",
+          email: `deleted_${suffix}@deleted.invalid`,
+          mobile: `DEL_${suffix}`,
+          address: "",
+          state: "",
+          city: "",
+          imageUrl: "",
+          password: unusablePassword,
+          isActive: false,
+          status: "blocked",
+          deletedAt: new Date(),
+        },
+        $inc: { tokenVersion: 1 },
+      },
+      { runValidators: false }
+    );
+
+    // Scrub personal data from KYC and Nominee records while preserving ledger tables
+    await Promise.allSettled([
+      Nominee.findOneAndUpdate(
+        { userId },
+        {
+          $set: {
+            name: "Deleted",
+            mobile: "",
+            address: "",
+            isActive: false,
+          },
+        },
+        { runValidators: false }
+      ),
+      Kyc.updateMany(
+        { userId },
+        {
+          $set: {
+            name: "Deleted User",
+            accountNo: "",
+            ifsc: "",
+            branch: "",
+            aadhaarUrl: "",
+            panUrl: "",
+            kycDocUrl: "",
+          },
+        },
+        { runValidators: false }
+      ),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      message: "Your account has been deleted and personal data removed.",
+    });
+  } catch (error) {
+    console.error("Error in deleteAccount:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete account.",
     });
   }
 };
